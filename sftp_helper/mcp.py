@@ -10,10 +10,10 @@ loaded once at server start and never accepted in a request body, see
 :mod:`sftp_helper.api`. ``/show-credentials`` stays an HTTP-only route: it is
 deliberately left out of the MCP tools, so an agent cannot read the host,
 login or key path back.
-Uses `fastapi-mcp` (https://github.com/tadata-org/fastapi_mcp): one wrapper
+Uses `fastmcp` (https://github.com/tadata-org/fastmcp): one wrapper
 publishes the whole existing HTTP surface, so the routes are never duplicated.
 
-Install the extra to pull in ``fastapi-mcp``::
+Install the extra to pull in ``fastmcp``::
 
     pip install "sftp-helper[mcp]"
 
@@ -29,8 +29,11 @@ Warith HARCHAOUI, Ph.D. — https://linkedin.com/in/warith-harchaoui/
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+
 try:
-    from fastapi_mcp import FastApiMCP
+    from fastmcp import FastMCP
+    from fastmcp.server.providers.openapi import MCPType
 except ImportError as exc:  # pragma: no cover - exercised only without the extra
     raise ImportError(
         'The MCP surface needs the [mcp] extra: pip install "sftp-helper[mcp]"'
@@ -55,10 +58,11 @@ _EXCLUDED_OPERATIONS = [
 
 # Publish every other HTTP endpoint (upload / download / delete / exists /
 # list / mkdir / ...) as an MCP tool.
-mcp = FastApiMCP(
-    app,
+_EXCLUDED_SET = set(_EXCLUDED_OPERATIONS)
+mcp = FastMCP.from_fastapi(
+    app=app,
     name="sftp-helper",
-    description=(
+    instructions=(
         "sftp-helper MCP tools: upload, download, delete, exists, dir-exists, "
         "list, remote-stat, mkdir, normalize-path, strip-path, tempfile and "
         "health against a single SFTP target reached via the system OpenSSH "
@@ -66,14 +70,23 @@ mcp = FastApiMCP(
         "fixed server-side at start time — no MCP tool call accepts or "
         "exposes them."
     ),
-    exclude_operations=_EXCLUDED_OPERATIONS,
+    route_map_fn=lambda route, _t: (
+        MCPType.EXCLUDE if route.operation_id in _EXCLUDED_SET else MCPType.TOOL
+    ),
 )
-# Newer fastapi-mcp splits mount() into transport-specific mount_http(); fall back to
-# the legacy mount() so a range of fastapi-mcp versions keeps working.
-if hasattr(mcp, "mount_http"):
-    mcp.mount_http()
-else:  # pragma: no cover - legacy fastapi-mcp
-    mcp.mount()
+_mcp_app = mcp.http_app(path="/mcp", json_response=True)
+_orig_lifespan = app.router.lifespan_context
+
+
+@asynccontextmanager
+async def _mcp_lifespan(target_app):
+    async with _orig_lifespan(target_app), _mcp_app.lifespan(target_app):
+        yield
+
+
+app.router.lifespan_context = _mcp_lifespan
+for _route in _mcp_app.routes:
+    app.router.routes.append(_route)
 
 
 def main(argv: list[str] | None = None) -> None:

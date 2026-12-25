@@ -1,7 +1,7 @@
 """
 Smoke test for the MCP surface (`sftp_helper.mcp`).
 
-Gated on the ``mcp`` extra (FastAPI + fastapi-mcp). Importing `sftp_helper.mcp`
+Gated on the ``mcp`` extra (FastAPI + fastmcp). Importing `sftp_helper.mcp`
 mounts an MCP endpoint onto the FastAPI app; we check the endpoint is wired
 and that the HTTP API keeps serving alongside it, using only ``/health``
 (no live SFTP server needed — same constraint as ``test_api.py``). Skips
@@ -21,7 +21,7 @@ from __future__ import annotations
 import pytest
 
 pytest.importorskip("fastapi")
-pytest.importorskip("fastapi_mcp")
+pytest.importorskip("fastmcp")
 httpx = pytest.importorskip("httpx")
 
 from fastapi.testclient import TestClient  # noqa: E402
@@ -71,7 +71,9 @@ def test_show_credentials_is_not_an_mcp_tool() -> None:
     """The description promises no MCP tool exposes the credentials, so
     ``/show-credentials`` (host, login, key path) stays an HTTP-only route:
     it must not be published as a tool, while the HTTP route keeps working."""
-    names = {tool.name for tool in mcp_module.mcp.tools}
+    import asyncio
+
+    names = {tool.name for tool in asyncio.run(mcp_module.mcp.list_tools())}
     assert not any("show_credentials" in n for n in names), names
     # Every other route is still a tool: the exclusion is surgical.
     assert any("strip_path" in n for n in names), names

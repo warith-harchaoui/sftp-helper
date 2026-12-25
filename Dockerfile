@@ -8,7 +8,7 @@
 # container can serve the HTTP surface out of the box.
 #
 # [mcp], not [api], because the default CMD below is `sftp-helper-mcp`, and
-# that entry point imports fastapi-mcp — which only [mcp] pulls in. Built with
+# that entry point imports fastmcp — which only [mcp] pulls in. Built with
 # [api] the image came up and died immediately on its own default command.
 # [mcp] depends on [api], so the HTTP surface comes along either way.
 #
