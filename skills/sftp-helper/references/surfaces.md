@@ -67,7 +67,7 @@ host, login and key path stay readable on the loopback HTTP API only.
 Register it with Claude Code:
 
 ```bash
-claude mcp add sftp-helper --transport http http://127.0.0.1:8000/mcp
+claude mcp add sftp-helper --transport http http://127.0.0.1:8007/mcp
 ```
 
 **An agent holding these tools can overwrite and delete files on the user's
