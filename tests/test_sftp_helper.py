@@ -1442,3 +1442,35 @@ def test_sftp_and_ssh_share_one_option_builder() -> None:
     """
     argv, _ = sftph_main._sftp_argv(_CRED)
     assert "ServerAliveInterval=15" in argv
+
+
+@pytest.mark.parametrize(
+    "err",
+    [
+        "ssh: Could not resolve hostname sftp.exmaple.com: nodename nor servname provided",
+        "Host key verification failed.",
+        "user@host: Permission denied (publickey,password).",
+    ],
+)
+def test_a_definitive_failure_is_not_retried(cred, tmp_path, monkeypatch, err):
+    """The DX review of 2026-12-21 lost 24 s to a mistyped host: four attempts
+    at a name that would never resolve. A refused login is never retried
+    either, since repeating it is what trips a server's lockout."""
+    local = tmp_path / "a.txt"
+    local.write_text("AB")
+    monkeypatch.setattr(sftph_main, "remote_stat", lambda _path, _cred: None)
+    monkeypatch.setattr(
+        sftph_main, "_run_sftp", lambda *_a, **_k: {"code": 0, "out": "", "err": ""}
+    )
+    calls = []
+
+    def refuse(cred_, commands, *, total, probe, desc, progress=True):
+        calls.append(commands)
+        return {"code": 255, "out": "", "err": err}
+
+    monkeypatch.setattr(sftph_main, "_run_sftp_with_progress", refuse)
+    monkeypatch.setattr(sftph_main.time, "sleep", lambda _s: pytest.fail("slept before a retry"))
+    with pytest.raises(sftph.SFTPConnectionError) as info:
+        sftph.upload(str(local), cred, "/inbox/a.txt", retries=3)
+    assert len(calls) == 1
+    assert "Upload failed:" not in str(info.value)  # one level of message, not two

@@ -228,8 +228,10 @@ nettoyage automatique, vérification stricte de la clé d'hôte), voir
 Voici un exemple d'utilisation de SFTP Helper (**ne fonctionnera pas sans un `path/to/settings.yaml` valide**) :
 
 ```python
-import sftp_helper as sftph
+import posixpath
+
 import os_helper as osh
+import sftp_helper as sftph
 
 # Écrire un petit fichier texte
 local_file = "example.txt"
@@ -239,8 +241,9 @@ with open(local_file, "wt") as f:
 # Charger les identifiants depuis JSON / YAML ou repli sur .env / variables d'environnement.
 cred = sftph.credentials("path/to/settings.yaml")
 
-remote_file = cred["sftp_destination_path"] + "/" + local_file
-url = cred["sftp_https"] + "/" + local_file
+# posixpath, pas « + "/" + » : avec la racine "/" par défaut, ce dernier donnait "//example.txt"
+remote_file = posixpath.join(cred["sftp_destination_path"], local_file)
+url = cred["sftp_https"].rstrip("/") + "/" + local_file
 
 # upload() lève une exception en cas d'échec et retourne l'adresse distante écrite en cas de succès.
 sftph.upload(local_file, cred, remote_file)

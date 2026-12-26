@@ -46,9 +46,11 @@ __all__ = [
     "remote_stat",
     "upload_many",
     "download_many",
+    "SFTPConnectionError",
 ]
 
 from .main import (
+    SFTPConnectionError,
     credentials,
     delete,
     download,

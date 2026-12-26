@@ -220,8 +220,10 @@ For the full catalog of recipes (uploads, downloads, existence checks, recursive
 Here's an example of how to use SFTP helper (**won't work without a valid `path/to/settings.yaml`**):
 
 ```python
-import sftp_helper as sftph
+import posixpath
+
 import os_helper as osh
+import sftp_helper as sftph
 
 # Write a small text file
 local_file = "example.txt"
@@ -231,8 +233,9 @@ with open(local_file, "wt") as f:
 # Load creds from JSON / YAML file, or fall back to .env / environment vars.
 cred = sftph.credentials("path/to/settings.yaml")
 
-remote_file = cred["sftp_destination_path"] + "/" + local_file
-url = cred["sftp_https"] + "/" + local_file
+# posixpath, not + "/" +: with the default root "/", the latter gave "//example.txt"
+remote_file = posixpath.join(cred["sftp_destination_path"], local_file)
+url = cred["sftp_https"].rstrip("/") + "/" + local_file
 
 # upload() raises on failure and returns the remote address it wrote on success.
 sftph.upload(local_file, cred, remote_file)

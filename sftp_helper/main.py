@@ -133,6 +133,29 @@ _CONNECT_ERROR_MARKERS = (
     "Operation timed out",
 )
 
+# The subset no retry can cure: a mistyped host name, an untrusted host key, a
+# refused login. Retrying them cost a newcomer 24 s per typo (four attempts),
+# and retrying a refused login is how a server's lockout gets triggered.
+_PERMANENT_ERROR_MARKERS = (
+    "Could not resolve hostname",
+    "Name or service not known",
+    "nodename nor servname provided",
+    "Host key verification failed",
+    "Permission denied (",
+    "Permission denied, please try again",
+    "Too many authentication failures",
+)
+
+
+class SFTPConnectionError(Exception):
+    """The server was never reached, or refused the login.
+
+    A subclass of ``Exception``, so every existing ``except Exception`` still
+    catches it; a caller who needs to tell "unreachable" from "file missing"
+    catches this one.
+    """
+
+
 # Substrings that mark a benign "the path is simply not there" result. Seeing
 # one of these lets an existence / directory probe answer ``False`` with
 # confidence instead of raising.
@@ -868,7 +891,9 @@ def _raise_if_connect_error(err: str, cred: dict, context: str) -> None:
                 "logins after too many in a row. Wait several minutes before trying "
                 "again, and batch the work into fewer calls."
             )
-        raise Exception(f"{context} failed to reach {target}.\nError:\n\t{err.strip()}{hint}")
+        raise SFTPConnectionError(
+            f"{context} failed to reach {target}.\nError:\n\t{err.strip()}{hint}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1105,6 +1130,8 @@ def _upload_resumable(
             )
         else:
             last_err = res["err"]
+            if any(marker in last_err for marker in _PERMANENT_ERROR_MARKERS):
+                _raise_if_connect_error(last_err, cred, "upload")
             logger.warning(f"sftp upload attempt {attempt + 1} failed: {last_err.strip()}")
         if attempt < retries:
             time.sleep(_backoff_delay(attempt))
@@ -1208,6 +1235,8 @@ def _download_resumable(
             )
         else:
             last_err = res["err"]
+            if any(marker in last_err for marker in _PERMANENT_ERROR_MARKERS):
+                _raise_if_connect_error(last_err, cred, "download")
             logger.warning(f"sftp download attempt {attempt + 1} failed: {last_err.strip()}")
         if attempt < retries:
             time.sleep(_backoff_delay(attempt))
@@ -2128,6 +2157,10 @@ def upload(
         )
         logger.info(f"Upload successful: {local_path} -> {sftp_address}")
         return sftp_address
+    except SFTPConnectionError:
+        # Already says what failed and where; wrapping it again repeated the
+        # same cause twice over nine lines and hid its type from the caller.
+        raise
     except Exception as err:
         raise Exception(
             f"Upload failed:\n\t{local_path}\n\t->{sftp_address}.\nError:\n\t{err}"
@@ -2508,6 +2541,8 @@ def download(
         # os_helper.download_file's contract) — let it propagate as-is
         # rather than blurring it into the generic wrapped Exception below.
         raise
+    except SFTPConnectionError:
+        raise  # one level of message, and the type the caller can catch
     except Exception as err:
         raise Exception(
             f"Download failed:\n\t{sftp_address}\n\t->{local_path}.\nError:\n\t{err}"
