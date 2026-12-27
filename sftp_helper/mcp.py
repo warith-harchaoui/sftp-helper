@@ -10,7 +10,7 @@ loaded once at server start and never accepted in a request body, see
 :mod:`sftp_helper.api`. ``/show-credentials`` stays an HTTP-only route: it is
 deliberately left out of the MCP tools, so an agent cannot read the host,
 login or key path back.
-Uses `fastmcp` (https://github.com/tadata-org/fastmcp): one wrapper
+Uses `fastmcp` (https://github.com/PrefectHQ/fastmcp): one wrapper
 publishes the whole existing HTTP surface, so the routes are never duplicated.
 
 Install the extra to pull in ``fastmcp``::
