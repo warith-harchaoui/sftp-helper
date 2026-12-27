@@ -233,6 +233,31 @@ _OPTIONAL_KEYS = [
 ]
 
 
+def _required_from_file(config_path: str | None) -> dict | None:
+    """Return the parsed config when a file under `config_path` holds the trio.
+
+    Parameters
+    ----------
+    config_path : str | None
+        Path to a JSON/YAML file or a directory containing one.
+
+    Returns
+    -------
+    dict | None
+        The whole parsed file (required and optional keys alike), or ``None``
+        when no file there holds every required key, so the environment is
+        the source to read.
+    """
+    if osh.emptystring(config_path):
+        return None
+    try:
+        return osh.get_config(
+            _REQUIRED_KEYS, "SFTP", config_path, env_files=[], allow_ambient_env=False
+        )
+    except RuntimeError:
+        return None
+
+
 def credentials(config_path: str | None = None) -> dict:
     """
     Retrieve SFTP credentials from a configuration file, folder, or environment.
@@ -242,6 +267,11 @@ def credentials(config_path: str | None = None) -> dict:
     (``sftp_destination_path``, default ``"/"``) are optional and fall back to
     documented defaults — so a key-based login writing to the server root needs
     just the three required fields.
+
+    Optional keys come only from the source that supplied the required ones.
+    A file that holds the three required keys gets nothing from ``.env`` or the
+    environment; an ``SFTP_PASSWD`` exported beside it is ignored, with one
+    warning that names the variable.
 
     Parameters
     ----------
@@ -256,23 +286,41 @@ def credentials(config_path: str | None = None) -> dict:
         optional keys were supplied. ``sftp_destination_path`` is always set
         (defaulting to ``"/"``).
     """
-    # ``osh.get_config`` resolves the required trio from (in order) an explicit
-    # file, a directory containing one, then env vars / ``.env`` — and raises
-    # if none of those sources provides the full set, so callers never get a
-    # half-populated credentials dict.
-    cred = osh.get_config(_REQUIRED_KEYS, "SFTP", config_path)
-
-    # Backfill optional keys. A file-sourced config already carries every key it
-    # declared (``get_config`` returns the whole parsed dict), so this only ever
-    # adds anything for env-var / ``.env`` setups — where ``get_config`` returns
-    # just the requested keys. ``get_config`` has already merged any ``.env``
-    # into ``os.environ`` by now, so reading the environment here is safe.
-    for key in _OPTIONAL_KEYS:
-        if key in cred:
-            continue
-        value = os.environ.get(key.upper(), os.environ.get(key))
-        if value is not None:
-            cred[key] = value
+    # Optional keys come only from the source that supplied the required trio.
+    # A key-auth file for host A next to an ``SFTP_PASSWD`` exported for host B
+    # would otherwise hand host B's password to ``sshpass`` for host A. The
+    # first call reads the file alone (no ``.env``, no process environment),
+    # which tells a file source from an environment source without guessing
+    # from the shape of the result.
+    cred = _required_from_file(config_path)
+    if cred is not None:
+        ignored = [
+            name
+            for key in _OPTIONAL_KEYS
+            if key not in cred
+            for name in (key.upper(), key)
+            if name in os.environ
+        ]
+        if ignored:
+            # Names only, never values: this line reaches logs and MCP hosts.
+            logger.warning(
+                "SFTP credentials come from %s; ignoring environment variable(s) %s, "
+                "which belong to another source. Put the key in that file to use it.",
+                config_path,
+                ", ".join(ignored),
+            )
+    else:
+        # ``osh.get_config`` tries the file again, then ``.env`` / the
+        # environment, and raises when no source holds the full trio. It has
+        # merged any ``.env`` into ``os.environ`` by the time it returns, so the
+        # optional keys below read the same environment as the required ones.
+        cred = osh.get_config(_REQUIRED_KEYS, "SFTP", config_path)
+        for key in _OPTIONAL_KEYS:
+            if key in cred:
+                continue
+            value = os.environ.get(key.upper(), os.environ.get(key))
+            if value is not None:
+                cred[key] = value
 
     # The destination path is optional: an empty or absent value means "write
     # under the server root". Pin it so downstream code can always read it.

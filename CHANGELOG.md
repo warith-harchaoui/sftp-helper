@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A settings file no longer borrows a password from the shell.** Before this fix, a key-auth `settings.yaml` for host A took the `SFTP_PASSWD` exported for host B. Then `sshpass` sent host B's password to host A. Optional keys now come only from the source that supplied the three required ones: the file, or the environment when no file holds them. Beside a complete file, an exported variable is ignored. One warning names it, without its value. Whoever kept the password in the shell next to a file now writes it in the file.
 - **The quick start joins remote paths with `posixpath.join`.** Its `+ "/" +` produced `//example.txt`.
 - **`sftp-helper-mcp` without its extra prints one line.** A missing extra ended in a traceback that buried the install command. The command, `--help` included, now prints that command (`pip install "sftp-helper[mcp]"`) on one line and exits 1. A library import of the module raises `ImportError` as before.
 

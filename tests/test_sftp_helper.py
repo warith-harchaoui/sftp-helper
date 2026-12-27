@@ -161,6 +161,43 @@ def test_credentials_required_keys_enforced_and_optional_keys_default(tmp_path):
     assert cred["sftp_destination_path"] == "/"  # empty/absent -> server root
 
 
+def test_a_file_without_password_never_takes_the_shell_password(monkeypatch, tmp_path, caplog):
+    """A key-auth file for host A next to ``SFTP_PASSWD`` exported for host B:
+    host B's password must never reach ``sshpass`` for host A. Optional keys
+    come only from the source that supplied the required ones; the ignored
+    variable is named in one warning, its value never."""
+    secret = "host-b-password-do-not-leak"
+    monkeypatch.setenv("SFTP_PASSWD", secret)
+    monkeypatch.setenv("SFTP_PORT", "2222")
+    cfg = tmp_path / "settings.yaml"
+    cfg.write_text(
+        yaml.safe_dump(
+            {
+                "sftp_host": "host-a.example.com",
+                "sftp_login": "alice",
+                "sftp_https": "https://host-a.example.com",
+                "sftp_key": "~/.ssh/id_ed25519.pub",
+            }
+        )
+    )
+    with caplog.at_level("WARNING", logger="sftp_helper.main"):
+        cred = sftph.credentials(str(cfg))
+    assert "sftp_passwd" not in cred
+    assert "sftp_port" not in cred
+    assert sftph_main._password_prefix(cred) == ([], {}, False)
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1, warnings
+    assert "SFTP_PASSWD" in warnings[0] and "SFTP_PORT" in warnings[0]
+    assert secret not in caplog.text
+
+    # The environment still supplies optional keys when it supplied the
+    # required ones too.
+    for k, v in CRED_KEYS.items():
+        monkeypatch.setenv(k.upper(), v)
+    cred = sftph.credentials(str(tmp_path / "absent"))
+    assert cred["sftp_passwd"] == secret
+
+
 # ---------------------------------------------------------------------------
 # Fake ``sftp`` backend
 # ---------------------------------------------------------------------------
