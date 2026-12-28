@@ -51,7 +51,7 @@ PyPI's release history and this repository's `CHANGELOG.md`, not from a marketin
 
 - **Upload** a local file **or directory** to the server.
   - **Destination.** Pass an explicit `sftp://host/path`, or omit it (single file only) to get a deterministic **content-hashed** name under `sftp_destination_path` — identical bytes de-duplicate to the same path.
-  - **Directories travel as one stream.** `upload_many` packs and ships a single tar archive (one `put` plus one remote `tar` extraction) whenever the server accepts exec, instead of one round trip per file. A server that runs no command (Gandi Simple Hosting, any `ForceCommand internal-sftp` account) gets the files one by one, over one shared connection. A single file always goes alone.
+  - **Directories travel as one stream.** `upload_many` packs and ships a single tar archive (one `put` plus one remote `tar` extraction) whenever the server accepts exec, instead of one round trip per file. A server that runs no command (Gandi Simple Hosting, any `ForceCommand internal-sftp` account) gets the files one by one, over one shared connection, in two `sftp` calls per file plus one listing per directory. A single file always goes alone.
   - **Knobs.** `overwrite=False` skips destinations already present with a matching size (incremental sync), `resume=False` discards a stale partial transfer instead of continuing it, `progress=False` suppresses the progress bar.
 - **Download** a remote file **or directory** to disk (defaults to the remote
   basename for a single file), archive-accelerated the same way via

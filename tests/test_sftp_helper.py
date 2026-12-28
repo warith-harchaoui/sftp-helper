@@ -857,7 +857,9 @@ def test_upload_many_dispatch(cred, monkeypatch):
         sftph_main, "_upload_many_archive", lambda fs, _c, **k: archive_calls.append(fs) or {}
     )
     monkeypatch.setattr(
-        sftph_main, "upload", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no per-file"))
+        sftph_main,
+        "_upload_each",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("no per-file")),
     )
     sftph.upload_many(files, cred)
     assert archive_calls == [files]
@@ -870,9 +872,7 @@ def test_upload_many_dispatch(cred, monkeypatch):
         lambda *a, **k: (_ for _ in ()).throw(AssertionError("no archive")),
     )
     seen = []
-    monkeypatch.setattr(
-        sftph_main, "upload", lambda local, _c, addr, **k: seen.append((local, addr)) or addr
-    )
+    monkeypatch.setattr(sftph_main, "_upload_each", lambda fs, _c, **k: seen.extend(fs) or dict(fs))
     result = sftph.upload_many(files, cred)
     assert seen == files
     assert result == dict(files)
@@ -902,9 +902,7 @@ def test_upload_many_dispatch(cred, monkeypatch):
 
     # archive=False forces per-file without ever probing.
     seen.clear()
-    monkeypatch.setattr(
-        sftph_main, "upload", lambda local, _c, addr, **k: seen.append((local, addr)) or addr
-    )
+    monkeypatch.setattr(sftph_main, "_upload_each", lambda fs, _c, **k: seen.extend(fs) or dict(fs))
     sftph.upload_many(files, cred, archive=False)
     assert seen == files
 
@@ -922,10 +920,10 @@ def test_upload_many_dispatch(cred, monkeypatch):
     )
     kwargs_seen = []
     monkeypatch.setattr(
-        sftph_main, "upload", lambda local, _c, addr, **k: kwargs_seen.append(k) or addr
+        sftph_main, "_upload_each", lambda fs, _c, **k: kwargs_seen.append(k) or dict(fs)
     )
     sftph.upload_many(files, cred, archive=True, overwrite=False)
-    assert kwargs_seen == [{"retries": 3, "overwrite": False, "resume": True, "progress": True}] * 2
+    assert kwargs_seen == [{"retries": 3, "overwrite": False, "resume": True, "progress": True}]
 
 
 # ---------------------------------------------------------------------------

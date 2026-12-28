@@ -2590,7 +2590,10 @@ def upload_many(
         extracts the whole batch in one shot with no per-entry stat, so it
         has no way to honour a per-file skip.
     resume, progress
-        Forwarded to :func:`upload` for the per-file fallback path.
+        Forwarded to :func:`upload` for a file the per-file path hands over.
+        The per-file path itself (:mod:`sftp_helper.batch_upload`) sends each
+        file in two ``sftp`` calls, checks each directory once per call and
+        shows no byte bar, whose polling would cost one stat per tick.
 
     Returns
     -------
@@ -2612,18 +2615,20 @@ def upload_many(
         except Exception as exc:  # noqa: BLE001 — degrade to the always-available path
             logger.warning(f"Bulk archive upload failed ({exc}); falling back to per-file upload.")
 
-    results: dict[str, str] = {}
-    for local_path, sftp_address in files:
-        results[local_path] = upload(
-            local_path,
-            cred,
-            sftp_address,
-            retries=retries,
-            overwrite=overwrite,
-            resume=resume,
-            progress=progress,
-        )
-    return results
+    return _upload_each(
+        files, cred, retries=retries, overwrite=overwrite, resume=resume, progress=progress
+    )
+
+
+def _upload_each(files: list[tuple[str, str]], cred: dict, **options) -> dict[str, str]:
+    """Per-file path of :func:`upload_many`: two ``sftp`` calls per file.
+
+    See :mod:`sftp_helper.batch_upload`, imported here because it builds on
+    this module's own helpers.
+    """
+    from .batch_upload import upload_each
+
+    return upload_each(files, cred, **options)
 
 
 def download(
