@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`SFTP_HELPER_REFUSAL_RETRIES=0` means no retry.** The value went through `int(raw or 3)`, where `"0"` is false, so zero turned back into 3 and the retries after a refused login could not be switched off. Zero now stops at the first refusal. An empty or absent variable keeps 3, as does a value that is not a non-negative integer, which also logs a warning.
 - **Dotfiles are found on the server.** OpenSSH's `ls` hides names that start with a dot, so `remote_stat` never saw `.htaccess` or an upload's own temp file. Every upload of a dotfile then failed its size check on each retry. Listings now use `ls -la`; `.` and `..` are dropped, while `list_dir_stat` still leaves dotfiles out, as `list_dir` and the local folder walk do.
 - **An undecodable byte in OpenSSH's messages no longer kills a transfer.** The macOS client escapes part of a multibyte character in its messages; the strict UTF-8 decode raised `UnicodeDecodeError` before the exit code was read. Output is now decoded with replacement.
 

@@ -211,3 +211,38 @@ def test_a_call_is_timed_without_its_pacing_pause(monkeypatch):
     assert sftph_main._run_sftp(CRED, ["ls"])["seconds"] == 2.0
     # The second contact waits 5 s first; only the 2 s of the call count.
     assert sftph_main._run_sftp(CRED, ["ls"])["seconds"] == 2.0
+
+
+def test_refusal_retries_read_zero_as_zero(monkeypatch):
+    """`int(raw or 3)` turned "0" into 3: retries after a refusal could not be
+    switched off. Empty or absent keeps the default; garbage keeps it too."""
+    name = "SFTP_HELPER_REFUSAL_RETRIES"
+    default = sftph_main._DEFAULT_REFUSAL_RETRIES
+    monkeypatch.delenv(name, raising=False)
+    assert sftph_main._env_retries(name, default) == default
+    for raw, expected in [("0", 0), (" 0 ", 0), ("", default), ("  ", default), ("5", 5)]:
+        monkeypatch.setenv(name, raw)
+        assert sftph_main._env_retries(name, default) == expected, raw
+    for raw in ("-1", "three", "1.5"):
+        monkeypatch.setenv(name, raw)
+        assert sftph_main._env_retries(name, default) == default, raw
+
+
+def test_zero_refusal_retries_never_retries(monkeypatch):
+    """With 0, a refusal after an earlier success comes back at once: one
+    call, no backoff sleep, no second login."""
+    sleeps = _clock(monkeypatch)
+    monkeypatch.setattr(sftph_main, "_REFUSAL_RETRIES", 0)
+    answers = iter([(0, "", ""), (255, "", DENIED), (0, "ok", "")])
+    calls = []
+
+    def fake_system(argv, env):
+        calls.append(1)
+        return next(answers)
+
+    monkeypatch.setattr(sftph_main, "_system", fake_system)
+    sftph_main._remote(CRED, ["sftp"], {})
+    code, _o, err = sftph_main._remote(CRED, ["sftp"], {})
+    assert code == 255 and "Permission denied" in err
+    assert len(calls) == 2
+    assert all(s < 60 for s in sleeps)  # pacing gaps only, never the refusal backoff

@@ -776,7 +776,32 @@ def _env_range(name: str, default: tuple[float, float]) -> tuple[float, float]:
 
 _PACE_CONNECT = _env_range("SFTP_HELPER_PACE_CONNECT", (1.5, 4.0))
 _PACE_REUSE = _env_range("SFTP_HELPER_PACE_REUSE", (0.3, 1.5))
-_REFUSAL_RETRIES = int(os.environ.get("SFTP_HELPER_REFUSAL_RETRIES", "3") or 3)
+_DEFAULT_REFUSAL_RETRIES = 3
+
+
+def _env_retries(name: str, default: int) -> int:
+    """Read a retry count from the environment: empty or absent keeps ``default``.
+
+    ``0`` is a real value, meaning no retry at all: an ``int(raw or default)``
+    turned it back into the default, so the retries after a refusal could
+    never be switched off (Gandi's rule after a refusal is to wait an hour,
+    which no retry inside one call respects). A value that is not a
+    non-negative integer keeps the default, with a warning.
+    """
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        value = -1
+    if value < 0:
+        logger.warning(f"{name}={raw!r} is not a non-negative integer; using {default}")
+        return default
+    return value
+
+
+_REFUSAL_RETRIES = _env_retries("SFTP_HELPER_REFUSAL_RETRIES", _DEFAULT_REFUSAL_RETRIES)
 _REFUSAL_MIN_WAIT = 60.0
 _BACKOFF_CAP = 300.0
 
