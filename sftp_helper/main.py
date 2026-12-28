@@ -684,10 +684,18 @@ def _system(argv: list[str], env: dict[str, str]) -> tuple[int, str, str]:
     keeping the secret out of the argv).
     """
     logger.info("Executing: " + " ".join(shlex.quote(token) for token in argv))
+    # errors="replace": OpenSSH escapes part of a multibyte character in its
+    # messages (macOS client, `字` came back as b"\xe5\\255\\227"), which
+    # is not valid UTF-8. A strict decode raised UnicodeDecodeError and the
+    # transfer of any such file failed before its exit code was even read.
+    # Replacement touches only bytes that are not UTF-8: a name printed in
+    # UTF-8 or in octal escapes (see _unescape_ls_name) comes through intact.
     proc = subprocess.run(  # noqa: S603 — argv list, shell=False, no injection surface
         argv,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         env={**os.environ, **env},
     )
     return proc.returncode, proc.stdout, proc.stderr
@@ -1634,7 +1642,10 @@ def _unescape_ls_name(name: str) -> str:
 
 
 def _sftp_ls_long(cred: dict, remote_path: str) -> list[dict]:
-    """Immediate children of ``remote_path`` with type/size/mtime, via ``ls -l``.
+    """Immediate children of ``remote_path`` with type/size/mtime, via ``ls -la``.
+
+    Dotfiles are listed (``remote_stat`` must see ``.htaccess``); ``.`` and
+    ``..`` are not.
 
     Parameters
     ----------
@@ -1660,7 +1671,11 @@ def _sftp_ls_long(cred: dict, remote_path: str) -> list[dict]:
     # server's or the operator's own locale, so _LS_LONG_RE's month table
     # is reliable. This overrides only this subprocess's environment, not
     # the caller's.
-    res = _run_sftp(cred, [f'ls -l "{remote_path}"'], extra_env={"LC_ALL": "C", "LANG": "C"})
+    # -a: OpenSSH's `ls` hides names that begin with a dot (`man sftp`: "-a
+    # List files beginning with a dot"). Without it, remote_stat never saw
+    # `.htaccess` or the `.env.sftp-helper-upload` temp file, and every
+    # upload of a dotfile failed its size check four times over.
+    res = _run_sftp(cred, [f'ls -la "{remote_path}"'], extra_env={"LC_ALL": "C", "LANG": "C"})
     if res["code"] != 0:
         err = res["err"]
         if any(marker in err for marker in _NOT_FOUND_MARKERS):
@@ -1670,7 +1685,7 @@ def _sftp_ls_long(cred: dict, remote_path: str) -> list[dict]:
     entries = []
     for line in res["out"].splitlines():
         parsed = _parse_ls_long_line(line)
-        if parsed is not None:
+        if parsed is not None and parsed["name"] not in (".", ".."):
             entries.append(parsed)
     return entries
 
@@ -1792,6 +1807,8 @@ def _sftp_walk_long(cred: dict, remote_path: str) -> dict[str, dict]:
     """
     out: dict[str, dict] = {}
     for entry in _sftp_ls_long(cred, remote_path):
+        if entry["name"].startswith("."):
+            continue  # hidden entries stay out of a walk, as in list_dir and the local walk
         child = f"{remote_path.rstrip('/')}/{entry['name']}"
         if entry["is_dir"]:
             for rel, stat in _sftp_walk_long(cred, child).items():

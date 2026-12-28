@@ -516,10 +516,24 @@ def test_remote_stat(sftp, cred):
     result = sftph.remote_stat("/srv/uploads/x.txt", cred)
     assert result is not None
     assert result["size"] == 1234
-    assert 'ls -l "/srv/uploads"' in sftp.calls[0].batch
+    assert 'ls -la "/srv/uploads"' in sftp.calls[0].batch
 
     sftp.push(out="other.txt\n")  # parent listing exists, but not our file
     assert sftph.remote_stat("/srv/uploads/missing.txt", cred) is None
+
+
+def test_remote_stat_sees_dotfiles(sftp, cred):
+    """OpenSSH's `ls` hides names starting with a dot unless given -a, so
+    without it `.htaccess` and an upload's own temp file looked absent and
+    every upload of a dotfile failed its size check on each retry."""
+    sftp.push(
+        out=(
+            "drwxr-xr-x  3 u g  512 Aug 10 10:30 .\n"
+            "drwxr-xr-x  9 u g  512 Aug 10 10:30 ..\n"
+            "-rw-r--r--  1 u g   42 Aug 10 10:30 .htaccess\n"
+        )
+    )
+    assert sftph.remote_stat("/srv/uploads/.htaccess", cred)["size"] == 42
 
 
 def test_list_dir_stat_recursive(sftp, cred):
@@ -539,7 +553,25 @@ def test_list_dir_stat_recursive(sftp, cred):
     sftp.push(out="-rw-r--r--  1 u g  200 Aug 9 08:00 /srv/uploads/sub/b.txt\n")
     tree = sftph.list_dir_stat("/srv/uploads", cred)
     assert set(tree.keys()) == {"sub/b.txt"}
-    assert 'ls -l "/srv/uploads/sub"' in sftp.calls[-1].batch
+    assert 'ls -la "/srv/uploads/sub"' in sftp.calls[-1].batch
+
+
+def test_list_dir_stat_keeps_hidden_entries_out(sftp, cred):
+    """`ls -la` lists `.`, `..` and dotfiles; the walk keeps all three out, as
+    list_dir (`ls -1`) and the local folder walk do, so `.` is never walked
+    into forever and a sync compares the same files on both sides."""
+    sftp.push(
+        out=(
+            "drwxr-xr-x  3 u g  512 Aug 10 10:30 .\n"
+            "drwxr-xr-x  9 u g  512 Aug 10 10:30 ..\n"
+            "-rw-r--r--  1 u g   42 Aug 10 10:30 .htaccess\n"
+            "drwxr-xr-x  2 u g  512 Aug 10 10:30 .git\n"
+            "-rw-r--r--  1 u g  100 Aug 10 10:30 a.txt\n"
+        )
+    )
+    tree = sftph.list_dir_stat("/srv/uploads", cred)
+    assert set(tree) == {"a.txt"}
+    assert len(sftp.calls) == 1  # neither `.` nor `.git` was walked into
 
 
 # ---------------------------------------------------------------------------
