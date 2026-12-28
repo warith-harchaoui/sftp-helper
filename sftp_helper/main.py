@@ -106,6 +106,27 @@ _CONTROL_PERSIST = "10m"
 _SERVER_ALIVE_INTERVAL = os.environ.get("SFTP_HELPER_SERVER_ALIVE_INTERVAL", "15").strip() or "15"
 _SERVER_ALIVE_COUNT_MAX = os.environ.get("SFTP_HELPER_SERVER_ALIVE_COUNT_MAX", "4").strip() or "4"
 
+# SSH compression (zlib, OpenSSH's fixed level 6) on every connection. The SFTP
+# of Gandi Simple Hosting (OpenSSH 8.4p1, read from its banners on 2026-12-28,
+# no login) offers "none,zlib@openssh.com" both ways, and accepts no command,
+# so upload_many there goes file by file and no archive can be gzipped: this
+# is the only compression such a server will ever apply. HTML, JSON, SVG and
+# source code shrink to about a third; PDF, images, video and zip are already
+# compressed and gain almost nothing, at the cost of client CPU. On a fast LAN
+# zlib itself becomes the bottleneck: SFTP_HELPER_COMPRESSION=no turns it off.
+# With ControlMaster, the master connection negotiates compression for every
+# call attached to it, so _ensure_master builds its options here too, and a
+# master opened before a change keeps its setting until it closes.
+_COMPRESSION_OFF = ("no", "0", "false", "off")
+
+
+def _compression_enabled(value: str | None) -> bool:
+    """Read ``SFTP_HELPER_COMPRESSION``: on unless it says no, 0, false or off."""
+    return (value or "yes").strip().lower() not in _COMPRESSION_OFF
+
+
+_COMPRESSION = _compression_enabled(os.environ.get("SFTP_HELPER_COMPRESSION"))
+
 # Substrings that mark a *connection / authentication* failure in OpenSSH's
 # (English, never localized) stderr — as opposed to a per-file error such as
 # "No such file". These are used to tell "the server said the file is missing"
@@ -543,6 +564,8 @@ def _ssh_options(cred: dict, *, batch_mode: str) -> list[str]:
             "-o",
             f"ServerAliveCountMax={_SERVER_ALIVE_COUNT_MAX}",
         ]
+    if _COMPRESSION:
+        opts += ["-o", "Compression=yes"]  # see _COMPRESSION for when it pays
 
     # An extra known_hosts file is *added* to the defaults (kept explicit so we
     # do not accidentally drop the system store while trusting the extra one).

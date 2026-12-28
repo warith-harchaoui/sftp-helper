@@ -1503,6 +1503,71 @@ def test_keepalives_can_be_disabled_deliberately(monkeypatch: pytest.MonkeyPatch
     assert any(v.startswith("ConnectTimeout=") for v in values)
 
 
+# ---------------------------------------------------------------------------
+# SSH compression: on by default, off by SFTP_HELPER_COMPRESSION=no
+# ---------------------------------------------------------------------------
+# Gandi's SFTP offers zlib@openssh.com and runs no command, so upload_many goes
+# file by file there and SSH compression is the only one it will ever apply.
+
+_REAL_ENSURE_MASTER = sftph_main._ensure_master  # conftest stubs it per test
+
+
+def test_compression_is_on_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sftph_main, "_COMPRESSION", True)
+    assert "Compression=yes" in _opt_values()
+    argv, _ = sftph_main._sftp_argv(_CRED)
+    assert "Compression=yes" in argv
+    argv, _ = sftph_main._ssh_exec_argv(_CRED, "true")
+    assert "Compression=yes" in argv
+
+
+def test_compression_can_be_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sftph_main, "_COMPRESSION", False)
+    values = _opt_values()
+    assert not any(v.startswith("Compression") for v in values)
+    # The other bounds survive the opt-out.
+    assert any(v.startswith("ConnectTimeout=") for v in values)
+    assert any(v.startswith("ServerAliveInterval=") for v in values)
+
+
+@pytest.mark.parametrize(
+    ("value", "enabled"),
+    [
+        (None, True),
+        ("", True),
+        ("yes", True),
+        ("1", True),
+        ("no", False),
+        (" NO ", False),
+        ("0", False),
+        ("false", False),
+        ("off", False),
+    ],
+)
+def test_the_compression_variable_is_read_as_documented(value, enabled) -> None:
+    assert sftph_main._compression_enabled(value) is enabled
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_the_master_connection_negotiates_compression_too(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    """Under ControlMaster the master negotiates compression for every call
+    attached to it: a master built without the option would silently turn it
+    off for the whole run."""
+    monkeypatch.setattr(sftph_main, "_COMPRESSION", enabled)
+    monkeypatch.setattr(
+        sftph_main, "_password_prefix", lambda _c: (["sshpass", "-e"], {"SSHPASS": "x"}, True)
+    )
+    calls = []
+    monkeypatch.setattr(sftph_main, "_system", lambda argv, env: calls.append(argv) or (0, "", ""))
+    sftph_main._authenticated.add(sftph_main._control_path(_CRED))
+    _REAL_ENSURE_MASTER(_CRED)
+    (argv,) = calls
+    assert argv[-3:-1] == ["-f", "-N"]
+    assert ("Compression=yes" in argv) is enabled
+
+
 def test_sftp_and_ssh_share_one_option_builder() -> None:
     """One chokepoint, so a bound cannot be added to one path and miss the other.
 
