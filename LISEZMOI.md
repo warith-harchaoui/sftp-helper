@@ -51,7 +51,7 @@ Rien ici n'est promis sans preuve à l'appui : ces chiffres viennent directement
 
 - **Upload** d'un fichier local **ou d'un répertoire** vers le serveur.
   - **Destination.** Donnez une adresse `sftp://host/path` explicite. Omettez-la (fichier seul) pour obtenir un nom **haché sur le contenu** sous `sftp_destination_path` — des octets identiques se dédupliquent vers le même chemin.
-  - **Un répertoire voyage en un seul flux.** `upload_many` empaquette puis expédie une archive `tar.gz` unique (un `put` plus une extraction `tar` distante) dès que le serveur accepte l'exécution, au lieu d'un aller-retour par fichier.
+  - **Un répertoire voyage en un seul flux.** `upload_many` empaquette puis expédie une archive tar unique (un `put` plus une extraction `tar` distante) dès que le serveur accepte l'exécution, au lieu d'un aller-retour par fichier. Un serveur qui n'exécute aucune commande (Gandi Simple Hosting, tout compte en `ForceCommand internal-sftp`) reçoit les fichiers un par un, sur une seule connexion partagée. Un fichier seul part toujours seul.
   - **Options.** `overwrite=False` ignore les destinations déjà présentes avec la même taille (synchronisation incrémentale), `resume=False` abandonne un transfert partiel périmé au lieu de le continuer, `progress=False` masque la barre de progression.
 - **Download** d'un fichier **ou d'un répertoire** distant vers le disque (par
   défaut le nom de base distant pour un fichier seul), accéléré par archive de
@@ -305,6 +305,20 @@ Cela compte davantage ici que dans un client ponctuel, car le multiplexage de
 connexion est actif (`ControlMaster=auto`) : une connexion maîtresse coincée ne
 bloque pas seulement son propre transfert — tout appel ultérieur de la série
 s'attache à la même socket de contrôle puis se bloque avec elle.
+
+## Compression
+
+Chaque appel `ssh` ou `sftp` passe `-o Compression=yes` : OpenSSH compresse alors toute la session avec zlib, dans les deux sens, avec tout serveur qui propose `zlib@openssh.com`. Le SFTP de Gandi le propose sans exécuter aucune commande ; c'est donc la seule compression qu'un envoi vers Gandi reçoive.
+
+Le gain dépend des fichiers. Le HTML, le JSON, le SVG, le CSS ou le code source tombent à un tiers environ de leur taille. Les PDF, JPEG, PNG, vidéos ou fichiers zip sont déjà compressés : ils n'y gagnent presque rien, pour un coût en calcul côté client. Sur un réseau local rapide, zlib devient lui-même le goulot. On l'y coupe.
+
+```bash
+export SFTP_HELPER_COMPRESSION=no   # ou 0, false, off ; toute autre valeur la garde
+```
+
+Avec le multiplexage, la connexion maîtresse négocie la compression pour tous les appels qui s'y attachent. Une connexion maîtresse ouverte avant le changement de variable garde son réglage jusqu'à sa fermeture, dix minutes au plus après son dernier appel.
+
+Les archives d'`upload_many` ou de `download_many` suivent le même interrupteur. Sous compression SSH, l'archive tar part brute, car des octets déjà passés par gzip repasseraient par zlib sans rien gagner. Sans elle, l'archive passe par gzip au niveau 1 ou 6, ou reste brute, selon le choix qui coûte le moins de temps « compresser puis envoyer » au débit mesuré sur les transferts précédents vers le même hôte.
 
 ## Exposition multi-surface
 

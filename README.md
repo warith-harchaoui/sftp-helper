@@ -51,7 +51,7 @@ PyPI's release history and this repository's `CHANGELOG.md`, not from a marketin
 
 - **Upload** a local file **or directory** to the server.
   - **Destination.** Pass an explicit `sftp://host/path`, or omit it (single file only) to get a deterministic **content-hashed** name under `sftp_destination_path` — identical bytes de-duplicate to the same path.
-  - **Directories travel as one stream.** `upload_many` packs and ships a single `tar.gz` (one `put` plus one remote `tar` extraction) whenever the server accepts exec, instead of one round trip per file.
+  - **Directories travel as one stream.** `upload_many` packs and ships a single tar archive (one `put` plus one remote `tar` extraction) whenever the server accepts exec, instead of one round trip per file. A server that runs no command (Gandi Simple Hosting, any `ForceCommand internal-sftp` account) gets the files one by one, over one shared connection. A single file always goes alone.
   - **Knobs.** `overwrite=False` skips destinations already present with a matching size (incremental sync), `resume=False` discards a stale partial transfer instead of continuing it, `progress=False` suppresses the progress bar.
 - **Download** a remote file **or directory** to disk (defaults to the remote
   basename for a single file), archive-accelerated the same way via
@@ -297,6 +297,20 @@ This matters more here than it would in a one-shot client, because connection
 multiplexing is on (`ControlMaster=auto`): a wedged master connection does not
 only hang its own transfer — every later call in the run attaches to the same
 control socket and hangs with it.
+
+## Compression
+
+Every `ssh` and `sftp` call passes `-o Compression=yes`: OpenSSH then runs zlib over the whole session, in both directions, with any server that offers `zlib@openssh.com`. Gandi's SFTP offers it and runs no command, so this is the only compression a transfer to Gandi ever gets.
+
+What it saves depends on the files. HTML, JSON, SVG, CSS and source code shrink to about a third of their size. PDF, JPEG, PNG, video and zip files are already compressed: they gain almost nothing, at the cost of client CPU. On a fast local network zlib itself becomes the bottleneck, so turn it off there.
+
+```bash
+export SFTP_HELPER_COMPRESSION=no   # also 0, false or off; anything else keeps it on
+```
+
+With connection multiplexing on, the master connection negotiates compression for every call attached to it. A master opened before you change the variable keeps its old setting until it closes, ten minutes after its last call at most.
+
+The archives of `upload_many` and `download_many` follow the same switch. Under SSH compression the tar goes plain, since gzipped bytes would pass through zlib a second time for nothing. Without it, the archive is gzipped at level 1 or 6, or left plain, whichever takes the least "compress, then send" time at the throughput measured on earlier transfers to the same host.
 
 ## Multi-surface exposure
 

@@ -9,9 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **SSH compression, on by default.** Every `ssh` and `sftp` call passes `-o Compression=yes`, the detached master connection included, since under ControlMaster the master negotiates compression for every call attached to it. Gandi's SFTP offers `zlib@openssh.com` both ways and runs no command, so `upload_many` goes file by file there: SSH compression is all a transfer to Gandi gets. HTML, JSON or SVG shrink to about a third; PDF, images or zip files gain almost nothing. `SFTP_HELPER_COMPRESSION=no` (or `0`, `false`, `off`) turns it off, for a fast LAN where zlib becomes the bottleneck.
 - **`SFTPConnectionError`, exported by `sftp_helper`.** It is raised when the server was never reached or refused the login. It subclasses `Exception`, so every existing `except Exception` catches it as before. A caller who needs to tell "unreachable" from "file missing" catches this one. The error message holds one level instead of two nested wrappers.
 
 ### Changed
+
+- **Bulk archives are gzipped only when it pays.** Under SSH compression the tar of `upload_many` / `download_many` goes plain, since gzipped bytes would go through zlib twice. With it off, level 1, level 6 or no compression is chosen from the throughput measured on earlier transfers to the host and, for an upload, from a 1 MiB sample of the files. The rule lives in the new module `sftp_helper.transfer_plan`, tested without a server.
+- **`download_many` archives files where they are.** The remote `tar` reads every file in place, without the staging copy that doubled the disk used on the server. Only the requested members are written locally, each through a `.part` file. A batch whose command would exceed Linux's 128 KiB argument limit is split into several archives.
+- **One file never takes the archive path.** `upload_many` and `download_many` with a single file skip the exec probe and the archive, which cost one round trip more for nothing.
 
 - **A permanent error is no longer retried.** An unknown host name, an untrusted host key or a refused login raises `SFTPConnectionError` at the first attempt of an upload or a download. Four attempts cost 24 s per typo. Retrying a refused login also trips a server's lockout.
 - **`sftp-helper-mcp` listens on port 8007 by default, instead of 8000.** Nine bricks of the suite shared port 8000, so no two of them ran side by side. The suite's Code Mode gateway, one MCP endpoint in front of every running brick, found none of them to reach. `--port` and `SFTP_HELPER_PORT` choose another port as before.
@@ -19,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The MCP (Model Context Protocol) surface runs on FastMCP.** Installing the `[mcp]` extra now pulls `fastmcp` in place of `fastapi-mcp` and its `mcp<2` cap, which clashed with every package needing version 2 of the `mcp` library. Python 3.11 and later get fastmcp 4, built on `mcp` 2.x, while Python 3.10 gets fastmcp 3, which stays on `mcp` 1.x. Every HTTP route is published as a tool at the same `/mcp` path, as before.
 
 ### Fixed
+
+- **Dotfiles are found on the server.** OpenSSH's `ls` hides names that start with a dot, so `remote_stat` never saw `.htaccess` or an upload's own temp file. Every upload of a dotfile then failed its size check on each retry. Listings now use `ls -la`; `.` and `..` are dropped, while `list_dir_stat` still leaves dotfiles out, as `list_dir` and the local folder walk do.
+- **An undecodable byte in OpenSSH's messages no longer kills a transfer.** The macOS client escapes part of a multibyte character in its messages; the strict UTF-8 decode raised `UnicodeDecodeError` before the exit code was read. Output is now decoded with replacement.
 
 - **A settings file no longer borrows a password from the shell.** Before this fix, a key-auth `settings.yaml` for host A took the `SFTP_PASSWD` exported for host B. Then `sshpass` sent host B's password to host A. Optional keys now come only from the source that supplied the three required ones: the file, or the environment when no file holds them. Beside a complete file, an exported variable is ignored. One warning names it, without its value. Whoever kept the password in the shell next to a file now writes it in the file.
 - **The quick start joins remote paths with `posixpath.join`.** Its `+ "/" +` produced `//example.txt`.
