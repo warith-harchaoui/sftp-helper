@@ -1511,3 +1511,24 @@ def test_a_definitive_failure_is_not_retried(cred, tmp_path, monkeypatch, err):
         sftph.upload(str(local), cred, "/inbox/a.txt", retries=3)
     assert len(calls) == 1
     assert "Upload failed:" not in str(info.value)  # one level of message, not two
+
+
+def test_redacted_keeps_the_sftp_keys_and_hides_the_rest():
+    """A config shared with other tools: their secrets are counted, never shown."""
+    cred = {
+        "sftp_host": "h",
+        "sftp_login": 1234,
+        "sftp_https": "https://h",
+        "sftp_passwd": "hunter2",
+        "nextcloud_token": "nc",
+        "gdrive_client_secret": "gd",
+    }
+    shown = sftph_main.redacted(cred)
+    assert shown == {
+        "sftp_host": "h",
+        "sftp_login": 1234,
+        "sftp_https": "https://h",
+        "sftp_passwd": "***",
+        "other_keys_hidden": 2,
+    }
+    assert cred["sftp_passwd"] == "hunter2"  # the input is not mutated

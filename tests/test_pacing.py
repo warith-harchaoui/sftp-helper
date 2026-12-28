@@ -151,3 +151,42 @@ def test_key_auth_never_opens_a_master_by_hand(monkeypatch):
     sftph_main._authenticated.add(sftph_main._control_path(CRED))
     REAL_ENSURE_MASTER(CRED)
     assert calls == []
+
+
+def _refusing_server(monkeypatch):
+    """Every contact refused at login; returns the list of contacts made."""
+    _clock(monkeypatch)
+    calls = []
+
+    def fake_system(argv, env):
+        calls.append(argv)
+        return 255, "", DENIED
+
+    monkeypatch.setattr(sftph_main, "_system", fake_system)
+    return calls
+
+
+def test_upload_stops_at_the_first_refused_login(monkeypatch, tmp_path):
+    calls = _refusing_server(monkeypatch)
+    local = tmp_path / "f.txt"
+    local.write_text("hi")
+    try:
+        sftph_main._upload_resumable(CRED, str(local), "/a", desc="f", retries=3, progress=False)
+    except sftph_main.SFTPConnectionError:
+        pass
+    else:
+        raise AssertionError("a refused login must raise SFTPConnectionError")
+    assert len(calls) == 1
+
+
+def test_download_stops_at_the_first_refused_login(monkeypatch, tmp_path):
+    calls = _refusing_server(monkeypatch)
+    try:
+        sftph_main._download_resumable(
+            CRED, "/a", str(tmp_path / "a"), desc="a", retries=3, sha256=None, progress=False
+        )
+    except sftph_main.SFTPConnectionError:
+        pass
+    else:
+        raise AssertionError("a refused login must raise SFTPConnectionError")
+    assert len(calls) == 1

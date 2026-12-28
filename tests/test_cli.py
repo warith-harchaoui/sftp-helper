@@ -59,6 +59,8 @@ FAKE_CRED = {
     "sftp_https": "https://example.com/uploads",
     "sftp_destination_path": "/var/www/uploads",
     "sftp_passwd": "hunter2",
+    # A config shared with another tool: its secret must never be printed.
+    "nextcloud_token": "nc-secret-42",
 }
 
 
@@ -341,9 +343,11 @@ def test_cli_tempfile_prints_reserved_address_and_url(cli_driver: CLIDriver, mon
 
 
 def test_cli_show_credentials_masks_password(cli_driver: CLIDriver):
-    """The password is redacted; every other resolved field passes through."""
+    """The password is redacted; keys this helper does not read are hidden."""
     code, out = cli_driver.run(["show-credentials"])
     assert code == 0
     assert '"sftp_passwd": "***"' in out
     assert FAKE_CRED["sftp_passwd"] not in out
     assert FAKE_CRED["sftp_host"] in out
+    assert "nc-secret-42" not in out and "nextcloud_token" not in out
+    assert '"other_keys_hidden": 1' in out

@@ -85,6 +85,7 @@ from . import (
     strip_sftp_path,
     upload,
 )
+from .main import redacted
 
 # ---------------------------------------------------------------------------
 # App factory + shared plumbing
@@ -340,26 +341,6 @@ def _reject_retired_flag(old: str, new: str, sent: str | None) -> None:
     )
 
 
-def _mask(cred: dict) -> dict:
-    """Return a copy of ``cred`` with the SFTP password redacted.
-
-    Parameters
-    ----------
-    cred : dict
-        Resolved credentials, potentially containing ``sftp_passwd``.
-
-    Returns
-    -------
-    dict
-        A shallow copy whose ``sftp_passwd`` (when set) is replaced by
-        ``"***"`` so it never leaks into a response body.
-    """
-    masked = dict(cred)
-    if masked.get("sftp_passwd"):
-        masked["sftp_passwd"] = "***"
-    return masked
-
-
 # ---------------------------------------------------------------------------
 # Meta
 # ---------------------------------------------------------------------------
@@ -375,7 +356,7 @@ def health() -> dict:
 def show_credentials() -> JSONResponse:
     """Return the resolved credentials (password masked)."""
     cred = _cred_or_503()
-    return JSONResponse(_mask(cred))
+    return JSONResponse(redacted(cred))
 
 
 # ---------------------------------------------------------------------------

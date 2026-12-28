@@ -38,7 +38,6 @@ import sys
 import click
 import os_helper as osh
 
-# The same functions the library and the HTTP surface call — one source of truth.
 from . import (
     credentials,
     delete,
@@ -54,30 +53,8 @@ from . import (
     upload,
 )
 
-# ---------------------------------------------------------------------------
-# Shared helpers
-# ---------------------------------------------------------------------------
-
-
-def _mask(cred: dict) -> dict:
-    """Return a copy of ``cred`` with the SFTP password redacted for stdout.
-
-    Parameters
-    ----------
-    cred : dict
-        Resolved credentials, potentially containing ``sftp_passwd``.
-
-    Returns
-    -------
-    dict
-        A shallow copy whose ``sftp_passwd`` (when set) is replaced by ``"***"``.
-    """
-    # Never leak the SFTP password to stdout.
-    masked = dict(cred)
-    if masked.get("sftp_passwd"):
-        masked["sftp_passwd"] = "***"
-    return masked
-
+# The same functions the library and the HTTP surface call — one source of truth.
+from .main import redacted
 
 # ---------------------------------------------------------------------------
 # Top-level group
@@ -448,7 +425,7 @@ def tempfile_cmd(config_: str | None, ext: str, subdir: str) -> None:
 def show_credentials(config_: str | None) -> None:
     """Print the resolved credentials as JSON (password masked)."""
     cred = credentials(config_)
-    click.echo(json.dumps(_mask(cred), indent=2))
+    click.echo(json.dumps(redacted(cred), indent=2))
 
 
 def main() -> None:

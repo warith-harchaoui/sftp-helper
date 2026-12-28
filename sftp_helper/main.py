@@ -147,6 +147,16 @@ _PERMANENT_ERROR_MARKERS = (
 )
 
 
+def _is_permanent(err: BaseException) -> bool:
+    """Whether ``err`` (or what it wraps) is a failure no retry can cure.
+
+    A probe that swallows its own exception must still let a refused login
+    through: the next call would be a second login straight after a refusal,
+    the burst that trips a server's lockout.
+    """
+    return any(marker in str(err) for marker in _PERMANENT_ERROR_MARKERS)
+
+
 class SFTPConnectionError(Exception):
     """The server was never reached, or refused the login.
 
@@ -231,6 +241,24 @@ _OPTIONAL_KEYS = [
     "sftp_port",
     "sftp_known_hosts",
 ]
+
+
+def redacted(cred: dict) -> dict:
+    """``cred`` fit to print: the SFTP keys alone, the password masked.
+
+    A config file shared with other tools holds their secrets too (tokens,
+    OAuth clients), and ``credentials`` returns every key it read. Masking
+    ``sftp_passwd`` alone printed all of those in clear, so only the keys this
+    helper reads are kept; the others are counted, never named.
+    """
+    known = _REQUIRED_KEYS + _OPTIONAL_KEYS
+    shown = {key: cred[key] for key in known if key in cred}
+    if shown.get("sftp_passwd"):
+        shown["sftp_passwd"] = "***"
+    hidden = len([key for key in cred if key not in known])
+    if hidden:
+        shown["other_keys_hidden"] = hidden
+    return shown
 
 
 def _required_from_file(config_path: str | None) -> dict | None:
@@ -1151,7 +1179,9 @@ def _upload_resumable(
     for attempt in range(retries + 1):
         try:
             before = remote_stat(temp_remote, cred)
-        except Exception:  # noqa: BLE001 — an inconclusive stat just means "assume absent"
+        except Exception as err:  # noqa: BLE001 — an inconclusive stat just means "assume absent"
+            if _is_permanent(err):
+                raise
             before = None
         if before is None:
             command = f'put -p "{local_path}" "{temp_remote}"'
@@ -1259,7 +1289,9 @@ def _download_resumable(
 
     try:
         remote_info = remote_stat(remote_path, cred)
-    except Exception:  # noqa: BLE001 — an inconclusive stat just means "no known size yet"
+    except Exception as err:  # noqa: BLE001 — an inconclusive stat just means "no known size yet"
+        if _is_permanent(err):
+            raise
         remote_info = None
     remote_size = remote_info["size"] if remote_info else None
 
@@ -1794,6 +1826,8 @@ def remote_file_exists(sftp_address: str, cred: dict) -> bool:
         exists = _sftp_exists(cred, remote_path)
         logger.info(f"SFTP file {sftp_address} existence check: {exists}")
         return exists
+    except SFTPConnectionError:
+        raise  # keep the type: a caller tells unreachable from missing by it
     except Exception as err:
         raise Exception(
             f"Failed to check SFTP file existence for {sftp_address}.\nError: {err}"
@@ -1863,6 +1897,8 @@ def list_dir(ftp_dir: str, cred: dict, *, recursive: bool = False) -> list[str]:
         entries = _sftp_list(cred, remote_path, recursive=recursive)
         logger.info(f"SFTP list {ftp_dir}: {len(entries)} entrie(s)")
         return entries
+    except SFTPConnectionError:
+        raise  # keep the type: a caller tells unreachable from missing by it
     except Exception as err:
         raise Exception(f"Failed to list SFTP directory {ftp_dir}.\nError: {err}") from err
 
@@ -1910,6 +1946,8 @@ def remote_stat(sftp_address: str, cred: dict) -> dict | None:
             if entry["name"] == name and not entry["is_dir"]:
                 return {"size": entry["size"], "mtime": entry["mtime"]}
         return None
+    except SFTPConnectionError:
+        raise  # keep the type: a caller tells unreachable from missing by it
     except Exception as err:
         raise Exception(f"Failed to stat SFTP file {sftp_address}.\nError: {err}") from err
 
@@ -1955,6 +1993,8 @@ def list_dir_stat(ftp_dir: str, cred: dict) -> dict[str, dict]:
         tree = _sftp_walk_long(cred, remote_path)
         logger.info(f"SFTP stat {ftp_dir}: {len(tree)} file(s)")
         return tree
+    except SFTPConnectionError:
+        raise  # keep the type: a caller tells unreachable from missing by it
     except Exception as err:
         raise Exception(f"Failed to stat SFTP directory {ftp_dir}.\nError: {err}") from err
 
@@ -2038,6 +2078,8 @@ def delete(sftp_address: str, cred: dict) -> bool:
             return True
         _raise_if_connect_error(err, cred, "deletion")
         raise Exception(f"Failed to delete {sftp_address}:\n\t{err.strip()}")
+    except SFTPConnectionError:
+        raise  # keep the type: a caller tells unreachable from missing by it
     except Exception as err:
         raise Exception(f"Failed to delete SFTP file:\n\t{sftp_address}.\nError:\n\t{err}") from err
 
