@@ -55,6 +55,8 @@ from pathlib import Path
 
 import os_helper as osh
 
+from .transfer_plan import METER, SAMPLE_BYTES, gzip_level
+
 logger = logging.getLogger(__name__)
 
 # Diagnostics go through os-helper's logging surface (``osh.info`` /
@@ -791,6 +793,10 @@ _THROTTLE_MARKERS = (
 
 _pace_lock = threading.Lock()
 _last_contact: dict[str, float] = {}
+# Duration of this thread's last call to the server, pacing excluded. Per
+# thread: a progress bar's probe polls the server from the main thread while
+# the transfer it measures runs on a worker.
+_last_call = threading.local()
 _authenticated: set[str] = set()
 # When opening a detached master last failed, per target: one refused login
 # costs several password tries in the host's eyes, so never retry it per call.
@@ -885,10 +891,14 @@ def _remote(cred: dict, argv: list[str], env: dict[str, str]) -> tuple[int, str,
             _ensure_master(cred)
             _wait_turn(cred, reuse=_master_alive(cred))
             _last_contact[key] = time.monotonic()
+        started = time.monotonic()
         try:
             code, out, err = _system(argv, env)
         finally:
             _last_contact[key] = time.monotonic()
+            # The call alone, pacing pause excluded: the throughput meter
+            # divides by it (see _run_sftp's "seconds").
+            _last_call.seconds = _last_contact[key] - started
         throttled = code != 0 and any(m in err for m in _THROTTLE_MARKERS)
         if not throttled:
             if code == 0 or not any(m in err for m in _CONNECT_ERROR_MARKERS):
@@ -949,8 +959,9 @@ def _run_sftp(cred: dict, commands: list[str], *, extra_env: dict[str, str] | No
         with os.fdopen(fd, "w", encoding="utf-8") as fout:
             fout.write("\n".join(commands) + "\n")
         argv += ["-b", batch_path, _target(cred)]
+        _last_call.seconds = 0.0
         code, out, err = _remote(cred, argv, env)
-        return {"code": code, "out": out, "err": err}
+        return {"code": code, "out": out, "err": err, "seconds": _last_call.seconds}
     finally:
         # The batch file may hold a remote path but never a secret; still, leave
         # nothing behind.
@@ -1232,6 +1243,10 @@ def _upload_resumable(
         if res["code"] == 0:
             st = remote_stat(temp_remote, cred)
             if st and st["size"] == local_size:
+                sent = local_size - (
+                    before["size"] if before and command.startswith("reput") else 0
+                )
+                METER.record(_target(cred), sent, res.get("seconds", 0.0))
                 break
             logger.warning(
                 f"sftp upload: size mismatch after attempt {attempt + 1} "
@@ -1328,6 +1343,7 @@ def _download_resumable(
 
     last_err = ""
     for attempt in range(retries + 1):
+        had = probe() or 0
         res = _run_sftp_with_progress(
             cred,
             [f'reget -p "{remote_path}" "{part_path}"'],
@@ -1339,6 +1355,7 @@ def _download_resumable(
         if res["code"] == 0:
             have = os.path.getsize(part_path) if os.path.exists(part_path) else 0
             if remote_size is None or have == remote_size:
+                METER.record(_target(cred), have - had, res.get("seconds", 0.0))
                 break
             logger.warning(
                 f"sftp download: size mismatch after attempt {attempt + 1} "
@@ -2356,33 +2373,74 @@ def _upload_folder(
     return sftp_address
 
 
-def _upload_many_archive(files: list[tuple[str, str]], cred: dict) -> dict[str, str]:
-    """Bulk-upload via one local ``tar.gz`` -> one ``put`` -> one remote ``tar -x``.
+#: Longest remote command a bulk download sends in one go. ``sh -c`` receives
+#: the whole command as one argument, and Linux caps a single argument at
+#: 128 KiB (MAX_ARG_STRLEN); a larger batch is split into several archives.
+_MAX_REMOTE_COMMAND = 100_000
+
+
+def _archive_gzip_level(cred: dict, paths: list[str] | None = None) -> int:
+    """gzip level for a bulk archive to or from ``cred``'s host, 0 for a plain tar.
+
+    Always 0 under SSH compression: the SSH layer compresses the plain tar
+    while it streams, and a gzipped one would go through zlib a second time
+    for nothing. Otherwise :func:`transfer_plan.gzip_level` weighs the
+    measured throughput against a sample of ``paths`` (local files, for an
+    upload) or against typical zlib costs (no paths, for a download).
+    """
+    if _COMPRESSION:
+        return 0
+    sample = _batch_sample(paths) if paths else b""
+    return gzip_level(METER.throughput(_target(cred)), sample)
+
+
+def _batch_sample(paths: list[str]) -> bytes:
+    """Up to ``SAMPLE_BYTES`` read from the start of the first files of a batch."""
+    head = paths[:8]
+    share = max(1, SAMPLE_BYTES // max(1, len(head)))
+    chunks = []
+    for path in head:
+        with open(path, "rb") as fh:
+            chunks.append(fh.read(share))
+    return b"".join(chunks)
+
+
+def _add_regular_file(tf: tarfile.TarFile, local_path: str, arcname: str) -> None:
+    """Add ``local_path`` under ``arcname`` as a regular file, whatever it points at.
+
+    ``gettarinfo`` with an open file stats the file itself (``fstat``), so a
+    symlink is archived as the bytes it points at, exactly as ``sftp put``
+    sends them. Owner names and ids are blanked: they would only disclose
+    the local account, and a non-root extraction ignores them anyway.
+    """
+    with open(local_path, "rb") as fh:
+        info = tf.gettarinfo(arcname=arcname, fileobj=fh)
+        info.uid = info.gid = 0
+        info.uname = info.gname = ""
+        tf.addfile(info, fh)
+
+
+def _upload_many_archive(
+    files: list[tuple[str, str]], cred: dict, *, progress: bool = True
+) -> dict[str, str]:
+    """Bulk-upload via one local tar (gzipped when it pays) -> one ``put`` -> one remote ``tar -x``.
 
     Only called by :func:`upload_many` after :func:`_probe_exec` has
-    confirmed the server accepts arbitrary exec — a plain SFTP subsystem
+    confirmed the server accepts arbitrary exec: a plain SFTP subsystem
     cannot run ``tar``, and many hosting accounts restrict exec entirely
-    (see :func:`_probe_exec`'s docstring), which is why this is an
-    accelerator, never the only path. ``tar`` is preferred over ``zip``/
-    ``unzip`` here: it ships on effectively every POSIX box (including
-    minimal containers that lack ``unzip``), preserves file modes, and is
-    the format most operators reach for by hand when they need to sanity-
-    check the archive themselves.
+    (see :func:`_probe_exec`), which is why this is an accelerator, never
+    the only path. ``tar`` rather than ``zip``: it ships on every POSIX box,
+    BusyBox included, and keeps file modes.
+
+    Compression follows :func:`_archive_gzip_level`. Under SSH compression
+    (the default) the tar goes plain and the SSH layer compresses it in
+    flight. Without it, a sample of the batch is compressed at levels 1 and
+    6, and the level that minimises "build time + send time" at the
+    measured throughput wins, plain tar included.
 
     Every file must resolve under ``cred["sftp_destination_path"]`` (one
     archive can only explode under one root); a caller mixing destinations
     should split into separate :func:`upload_many` calls instead.
-
-    Staging and cleanup are done through ``os_helper`` /
-    ``sftp_helper``'s own house utilities rather than raw ``tempfile``
-    calls: :func:`os_helper.temporary_folder` (local staging tree),
-    :func:`os_helper.temporary_filename` (the local archive's path), and
-    :func:`remote_tempfile` (the remote archive's path) — each already
-    handles its own guaranteed cleanup, so this function does not track
-    any temp path by hand. The archive itself is built with the stdlib
-    :mod:`tarfile` (not :func:`os_helper.zip_folder`, which silently skips
-    dotfiles — a caller passing an explicit dotfile path here must see it
-    actually land, not vanish).
 
     Parameters
     ----------
@@ -2390,6 +2448,8 @@ def _upload_many_archive(files: list[tuple[str, str]], cred: dict) -> dict[str, 
         ``(local_path, sftp_address)`` pairs.
     cred : dict
         Credentials dict.
+    progress : bool, optional
+        Bar for the archive's own upload (default ``True``).
 
     Returns
     -------
@@ -2399,7 +2459,8 @@ def _upload_many_archive(files: list[tuple[str, str]], cred: dict) -> dict[str, 
     Raises
     ------
     ValueError
-        If any `sftp_address` falls outside the shared destination root.
+        If any `sftp_address` falls outside the shared destination root, or
+        names the root itself.
     Exception
         If the upload or the remote tar extraction fails.
     """
@@ -2415,49 +2476,45 @@ def _upload_many_archive(files: list[tuple[str, str]], cred: dict) -> dict[str, 
                 "every target under one root."
             )
         arcname = remote_path[len(dest_root) :].lstrip("/")
+        if not arcname:
+            raise ValueError(f"{sftp_address!r} names the destination root itself, not a file.")
         entries.append((local_path, sftp_address, arcname))
 
-    # Stage a mirror tree (arcname-relative) so the tar archive's own member
-    # names line up exactly with each file's position under dest_root,
-    # without us touching the tar format's path bookkeeping directly.
-    with osh.temporary_folder(prefix="sftp-helper-bulk") as staging:
-        for local_path, _addr, arcname in entries:
-            staged_path = os.path.join(staging, arcname)
-            osh.make_directory(os.path.dirname(staged_path) or staging)
-            osh.copyfile(local_path, staged_path)
+    paths = [local_path for local_path, _addr, _arc in entries]
+    total = sum(os.path.getsize(path) for path in paths)
+    level = _archive_gzip_level(cred, paths)
+    ext = "tar.gz" if level else "tar"
 
-        with osh.temporary_filename(suffix=".tar.gz", prefix="sftp-helper-bulk") as tar_path:
-            with tarfile.open(tar_path, "w:gz") as tf:
-                for root, _dirs, filenames in os.walk(staging):
-                    for filename in filenames:
-                        full_path = os.path.join(root, filename)
-                        tf.add(full_path, arcname=os.path.relpath(full_path, staging))
+    with osh.temporary_filename(suffix=f".{ext}", prefix="sftp-helper-bulk") as tar_path:
+        # tarfile's own default for "w:gz" is compresslevel=9, the slowest;
+        # the level is always passed explicitly.
+        mode, options = ("w:gz", {"compresslevel": level}) if level else ("w", {})
+        with tarfile.open(tar_path, mode, **options) as tf:
+            for local_path, _addr, arcname in entries:
+                _add_regular_file(tf, local_path, arcname)
 
-            with remote_tempfile(cred, ext="tar.gz") as (remote_tar, _url):
-                upload(tar_path, cred, remote_tar)
+        with remote_tempfile(cred, ext=ext) as (remote_tar, _url):
+            upload(tar_path, cred, remote_tar, progress=progress)
 
-                # -C extracts straight into target_dir (no separate cd needed)
-                # and tar creates missing subdirectories itself, same as the
-                # unzip path it replaces. tar always overwrites existing
-                # files on extraction, so no equivalent of unzip's -o is
-                # needed. The remote archive itself is cleaned up by
-                # remote_tempfile's own context-manager exit, success or
-                # failure alike — no explicit rm here.
-                target_dir = dest_root or "/"
-                # shlex.quote (POSIX shell quoting), not a hand-rolled f'"..."':
-                # this remote command runs through the target's actual shell,
-                # where a bare double-quoted "{...}" still lets $(...) / `...`
-                # command-substitution through — quoting must defeat that too.
-                cmd = f"tar -xzf {shlex.quote(remote_tar)} -C {shlex.quote(target_dir)}"
-                res = _run_ssh_exec(cred, cmd)
-                if res["code"] != 0:
-                    raise Exception(
-                        f"Remote tar extraction failed (exit {res['code']}): "
-                        f"{res['err'].strip() or res['out'].strip()}"
-                    )
-                logger.info(
-                    f"Bulk archive upload: {len(entries)} file(s) via {os.path.basename(remote_tar)}"
+            # -C extracts straight into target_dir and tar creates missing
+            # subdirectories itself. An existing file is replaced. The remote
+            # archive is removed by remote_tempfile on exit, success or not.
+            target_dir = dest_root or "/"
+            # shlex.quote (POSIX shell quoting), not a hand-rolled f'"..."':
+            # this command runs through the target's shell, where a bare
+            # double-quoted "{...}" still lets $(...) / `...` through.
+            flag = "-xzf" if level else "-xf"
+            cmd = f"tar {flag} {shlex.quote(remote_tar)} -C {shlex.quote(target_dir)}"
+            res = _run_ssh_exec(cred, cmd)
+            if res["code"] != 0:
+                raise Exception(
+                    f"Remote tar extraction failed (exit {res['code']}): "
+                    f"{res['err'].strip() or res['out'].strip()}"
                 )
+            logger.info(
+                f"Bulk archive upload: {len(entries)} file(s), {total} bytes, "
+                f"gzip level {level}, via {os.path.basename(remote_tar)}"
+            )
 
     return {local_path: sftp_address for local_path, sftp_address, _arc in entries}
 
@@ -2518,10 +2575,15 @@ def upload_many(
     if not files:
         return {}
 
-    use_archive = False if not overwrite else (_probe_exec(cred) if archive is None else archive)
+    # One file gains nothing from an archive: it costs an exec round trip more.
+    use_archive = (
+        False
+        if not overwrite or len(files) < 2
+        else (_probe_exec(cred) if archive is None else archive)
+    )
     if use_archive:
         try:
-            return _upload_many_archive(files, cred)
+            return _upload_many_archive(files, cred, progress=progress)
         except Exception as exc:  # noqa: BLE001 — degrade to the always-available path
             logger.warning(f"Bulk archive upload failed ({exc}); falling back to per-file upload.")
 
@@ -2743,35 +2805,91 @@ def _download_folder(
     return local_path
 
 
-def _download_many_archive(files: list[tuple[str, str]], cred: dict) -> dict[str, str]:
-    """Bulk-download via a remote-staged ``tar.gz`` -> one ``get`` -> one local ``tar -x``.
+def _command_batches(arcnames: list[str]) -> list[list[str]]:
+    """Split ``arcnames`` so each quoted list stays under :data:`_MAX_REMOTE_COMMAND`."""
+    batches: list[list[str]] = []
+    current: list[str] = []
+    length = 0
+    for arc in arcnames:
+        cost = len(shlex.quote(arc)) + 1
+        if current and length + cost > _MAX_REMOTE_COMMAND:
+            batches.append(current)
+            current, length = [], 0
+        current.append(arc)
+        length += cost
+    if current:
+        batches.append(current)
+    return batches
+
+
+def _unpack_wanted(tar_path: str, wanted: dict[str, list[str]]) -> None:
+    """Write each wanted member of ``tar_path`` to its local path(s), nothing else.
+
+    Only members whose name is a key of ``wanted`` and that are regular
+    files are read; the bytes go to ``<local_path>.part`` and are renamed
+    into place once complete, like :func:`download`. Nothing is ever written
+    to a path the archive names, so a hostile member name cannot escape.
+    Modes follow Python's ``data`` extraction filter (PEP 706): owner read
+    and write added, setuid, setgid, sticky and group/other write removed;
+    the remote mtime is kept, as ``get -p`` keeps it.
+
+    Raises
+    ------
+    Exception
+        If a wanted file is absent from the archive.
+    """
+    seen: set[str] = set()
+    with tarfile.open(tar_path) as tf:  # mode "r": gzip or plain, detected
+        for member in tf:
+            targets = wanted.get(member.name)
+            if targets is None or not member.isfile():
+                continue
+            source = tf.extractfile(member)
+            mode = (member.mode & 0o755) | 0o600
+            for local_path in targets:
+                parent = os.path.dirname(local_path)
+                if parent:
+                    osh.make_directory(parent)
+                part = local_path + ".part"
+                source.seek(0)
+                with open(part, "wb") as out:
+                    shutil.copyfileobj(source, out, 1 << 20)
+                os.chmod(part, mode)
+                os.utime(part, (member.mtime, member.mtime))
+                os.replace(part, local_path)
+            seen.add(member.name)
+    missing = sorted(set(wanted) - seen)
+    if missing:
+        raise Exception(f"Bulk archive is missing {len(missing)} file(s), first: /{missing[0]}")
+
+
+def _download_many_archive(
+    files: list[tuple[str, str]], cred: dict, *, progress: bool = True
+) -> dict[str, str]:
+    """Bulk-download via one remote ``tar -c`` (gzipped when it pays) -> one ``get`` -> local unpack.
 
     Only called by :func:`download_many` after :func:`_probe_exec` has
-    confirmed the server accepts arbitrary exec — a plain SFTP subsystem
-    cannot run ``tar``, and many hosting accounts restrict exec entirely
-    (see :func:`_probe_exec`'s docstring), which is why this is an
-    accelerator, never the only path. See :func:`_upload_many_archive` for
-    why ``tar`` is preferred over ``zip``/``unzip``.
+    confirmed the server accepts exec. The mirror image of
+    :func:`_upload_many_archive`: the remote ``tar`` reads every file in
+    place (``-C /`` and relative names, no staging copy, so no extra disk
+    on the server), writes one archive into a :func:`_remote_scratch_dir`,
+    compresses it with ``gzip -1`` or ``gzip -6`` when SSH compression is
+    off and the measured throughput says it pays
+    (:func:`_archive_gzip_level`), and the
+    archive comes back in one ``get``. Each file then goes straight to its
+    requested `local_path`, which may sit anywhere on the local disk.
 
-    The mirror image of :func:`_upload_many_archive`, run in reverse: there,
-    the *local* side stages a mirror tree and archives it before one
-    ``put``; here, the *remote* side stages a mirror tree (via ``cp``, in a
-    :func:`_remote_scratch_dir`) and archives it before one ``get``, then
-    the archive is exploded into a local staging tree (``os_helper``'s own
-    :func:`os_helper.temporary_folder` / :func:`os_helper.temporary_filename`
-    — kept temporary the same way the upload side keeps its staging tree
-    temporary) and each entry copied to its own requested `local_path` —
-    which, unlike `upload`'s single shared destination root, may be
-    scattered anywhere on the local disk, so no shared-root check applies
-    here.
+    A batch whose remote command would exceed :data:`_MAX_REMOTE_COMMAND`
+    is split into several archives.
 
     Parameters
     ----------
     files : list of (str, str)
-        ``(sftp_address, local_path)`` pairs — mirrors :func:`download`'s
-        own argument order.
+        ``(sftp_address, local_path)`` pairs, mirroring :func:`download`.
     cred : dict
         Credentials dict.
+    progress : bool, optional
+        Bar for the archive's own download (default ``True``).
 
     Returns
     -------
@@ -2781,63 +2899,39 @@ def _download_many_archive(files: list[tuple[str, str]], cred: dict) -> dict[str
     Raises
     ------
     Exception
-        If the remote staging/archiving, the download, or local extraction
-        fails.
+        If the remote archiving, the download, or the local unpack fails.
     """
-    entries: list[tuple[str, str, str]] = []  # (sftp_address, local_path, arcname)
+    wanted: dict[str, list[str]] = {}
     for sftp_address, local_path in files:
         arcname = strip_sftp_path(sftp_address, cred).lstrip("/")
-        entries.append((sftp_address, local_path, arcname))
+        wanted.setdefault(arcname, []).append(local_path)
 
-    with _remote_scratch_dir(cred) as stage_dir:
-        # One mkdir per distinct parent directory, then one cp per file —
-        # both sorted for a deterministic, readable command; cheap even for
-        # a large batch since each is a plain shell built-in / coreutil, no
-        # extra round trip per entry the way per-file mkdir/put would cost.
-        parent_dirs = sorted(
-            {arc.rsplit("/", 1)[0] for _addr, _local, arc in entries if "/" in arc}
-        )
-        # shlex.quote, not a hand-rolled f'"..."': see the matching comment in
-        # _upload_many_archive — a bare double-quoted "{...}" still lets
-        # $(...) / `...` command-substitution through in the remote shell.
-        parts = [f"mkdir -p {shlex.quote(f'{stage_dir}/{d}')}" for d in parent_dirs]
-        parts += [
-            f"cp -p {shlex.quote('/' + arc)} {shlex.quote(f'{stage_dir}/{arc}')}"
-            for _addr, _local, arc in entries
-        ]
-
-        with remote_tempfile(cred, ext="tar.gz") as (remote_tar, _url):
-            # -C stage_dir archives the staged tree's contents directly, no
-            # separate cd needed.
-            parts.append(f"tar -czf {shlex.quote(remote_tar)} -C {shlex.quote(stage_dir)} .")
-            res = _run_ssh_exec(cred, " && ".join(parts))
+    level = _archive_gzip_level(cred)
+    for batch in _command_batches(sorted(wanted)):
+        with _remote_scratch_dir(cred) as stage_dir:
+            remote_tar = f"{stage_dir}/bulk.tar"
+            names = " ".join(shlex.quote(arc) for arc in batch)
+            # -C / with relative names: each member is named exactly by its
+            # arcname. `--` ends the options, so a name starting with "-"
+            # stays a name. gzip runs as a second step joined by &&: POSIX sh
+            # has no pipefail, and a `tar | gzip` pipe would hide tar's exit.
+            cmd = f"tar -cf {shlex.quote(remote_tar)} -C / -- {names}"
+            if level:
+                cmd += f" && gzip -{level} {shlex.quote(remote_tar)}"
+                remote_tar += ".gz"
+            res = _run_ssh_exec(cred, cmd)
             if res["code"] != 0:
                 raise Exception(
                     f"Remote archive staging/tar failed (exit {res['code']}): "
                     f"{res['err'].strip() or res['out'].strip()}"
                 )
+            suffix = ".tar.gz" if level else ".tar"
+            with osh.temporary_filename(suffix=suffix, prefix="sftp-helper-bulk") as tar_path:
+                download(remote_tar, cred, tar_path, progress=progress)
+                _unpack_wanted(tar_path, {arc: wanted[arc] for arc in batch})
+        logger.info(f"Bulk archive download: {len(batch)} file(s), gzip level {level}")
 
-            with osh.temporary_filename(suffix=".tar.gz", prefix="sftp-helper-bulk") as tar_path:
-                download(remote_tar, cred, tar_path)
-
-                with osh.temporary_folder(prefix="sftp-helper-bulk") as extracted:
-                    # filter="data" (PEP 706): reject absolute members / links
-                    # that would escape `extracted` — belt-and-suspenders,
-                    # since arcnames here derive from paths the caller already
-                    # has full SFTP read access to, not untrusted input.
-                    with tarfile.open(tar_path) as tf:
-                        tf.extractall(extracted, filter="data")
-                    for _addr, local_path, arc in entries:
-                        parent = os.path.dirname(local_path)
-                        if parent:
-                            osh.make_directory(parent)
-                        osh.copyfile(os.path.join(extracted, arc), local_path)
-
-            logger.info(
-                f"Bulk archive download: {len(entries)} file(s) via {os.path.basename(remote_tar)}"
-            )
-
-    return {sftp_address: local_path for sftp_address, local_path, _arc in entries}
+    return dict(files)
 
 
 def download_many(
@@ -2895,10 +2989,15 @@ def download_many(
     if not files:
         return {}
 
-    use_archive = False if not overwrite else (_probe_exec(cred) if archive is None else archive)
+    # One file gains nothing from an archive: it costs an exec round trip more.
+    use_archive = (
+        False
+        if not overwrite or len(files) < 2
+        else (_probe_exec(cred) if archive is None else archive)
+    )
     if use_archive:
         try:
-            return _download_many_archive(files, cred)
+            return _download_many_archive(files, cred, progress=progress)
         except Exception as exc:  # noqa: BLE001 — degrade to the always-available path
             logger.warning(
                 f"Bulk archive download failed ({exc}); falling back to per-file download."

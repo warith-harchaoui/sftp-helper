@@ -190,3 +190,24 @@ def test_download_stops_at_the_first_refused_login(monkeypatch, tmp_path):
     else:
         raise AssertionError("a refused login must raise SFTPConnectionError")
     assert len(calls) == 1
+
+
+def test_a_call_is_timed_without_its_pacing_pause(monkeypatch):
+    """The throughput meter divides by "seconds": a 0.3 to 4 s pause counted
+    in it would make a link look several times slower than it is."""
+    now = [1000.0]
+    monkeypatch.setattr(sftph_main.time, "monotonic", lambda: now[0])
+
+    def fake_sleep(seconds):
+        now[0] += seconds
+
+    def fake_system(argv, env):
+        now[0] += 2.0  # the transfer itself
+        return 0, "", ""
+
+    monkeypatch.setattr(sftph_main.time, "sleep", fake_sleep)
+    monkeypatch.setattr(sftph_main, "_PACE_CONNECT", (5.0, 5.0))
+    monkeypatch.setattr(sftph_main, "_system", fake_system)
+    assert sftph_main._run_sftp(CRED, ["ls"])["seconds"] == 2.0
+    # The second contact waits 5 s first; only the 2 s of the call count.
+    assert sftph_main._run_sftp(CRED, ["ls"])["seconds"] == 2.0

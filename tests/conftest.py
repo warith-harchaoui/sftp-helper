@@ -20,3 +20,6 @@ def _no_pacing(monkeypatch):
     sftph_main._last_contact.clear()
     sftph_main._authenticated.clear()
     sftph_main._master_failed_at.clear()
+    # The throughput meter is process-wide: one test's transfer must not steer
+    # the next one's gzip decision.
+    sftph_main.METER.reset()
