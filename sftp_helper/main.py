@@ -993,6 +993,37 @@ def _run_sftp(cred: dict, commands: list[str], *, extra_env: dict[str, str] | No
         os.remove(batch_path)
 
 
+def _publish(
+    cred: dict, temp_remote: str, remote_path: str, *, extra_env: dict[str, str] | None = None
+) -> dict:
+    """Rename a verified temp file onto ``remote_path``, then ``ls`` it: one call, two at worst.
+
+    OpenSSH's ``rename`` uses the server's ``posix-rename@openssh.com``
+    extension when it is offered (any OpenSSH server since 4.9, Gandi's
+    8.4p1 among them), which replaces an existing file atomically: a reader
+    sees the old file or the new one, never no file. Removing the old file
+    first, as this module did until 2026-12-29, left ``remote_path`` absent
+    between the two commands, which on a web host means a 404, or a site
+    served without its ``.htaccess``.
+
+    A server without the extension refuses to rename onto an existing file.
+    Only then is the old file removed and the rename sent again.
+
+    Returns
+    -------
+    dict
+        The :func:`_run_sftp` result of the last call; its ``out`` holds the
+        ``ls -la`` of ``remote_path`` when ``code`` is 0.
+    """
+    rename = [f'rename "{temp_remote}" "{remote_path}"', f'ls -la "{remote_path}"']
+    pub = _run_sftp(cred, rename, extra_env=extra_env)
+    if pub["code"] == 0:
+        return pub
+    _raise_if_connect_error(pub["err"], cred, "upload publish")
+    logger.warning(f"atomic rename onto {remote_path} refused; removing it first")
+    return _run_sftp(cred, [f'-rm "{remote_path}"', *rename], extra_env=extra_env)
+
+
 def _raise_if_connect_error(err: str, cred: dict, context: str) -> None:
     """Raise a descriptive error if ``err`` looks like a connection/auth failure.
 
@@ -1185,9 +1216,10 @@ def _upload_resumable(
     :func:`upload` for the same destination — continues instead of
     restarting. Each attempt is verified by comparing the temp file's remote
     size to the local file's size; only a size-verified transfer is
-    published, atomically, onto ``remote_path`` (any existing file there is
-    removed, then the temp file renamed onto it, in one batch). A file only
-    ever appears at ``remote_path`` complete — never truncated.
+    published onto ``remote_path`` by :func:`_publish`: an atomic rename over
+    any existing file, with remove-then-rename only on a server that refuses
+    it. A file only ever appears at ``remote_path`` complete — never
+    truncated.
 
     OpenSSH's ``reput`` (``put -a``) only actually *resumes*: empirically (not
     just per ``man sftp``) it errors both when the remote temp file is wholly
@@ -1292,9 +1324,7 @@ def _upload_resumable(
             f"Partial data kept at {temp_remote} for a future resumed retry."
         )
 
-    # Atomic publish: drop whatever (if anything) is already at remote_path, then
-    # rename the verified temp file onto it — one batch, minimal exposure window.
-    pub = _run_sftp(cred, [f'-rm "{remote_path}"', f'rename "{temp_remote}" "{remote_path}"'])
+    pub = _publish(cred, temp_remote, remote_path)
     if pub["code"] != 0:
         _raise_if_connect_error(pub["err"], cred, "upload publish")
         raise Exception(f"Failed to publish {remote_path}: {pub['err'].strip()}")

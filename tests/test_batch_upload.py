@@ -35,6 +35,10 @@ class FakeServer:
         self.calls: list[list[str]] = []
         self.fail_put_with: str | None = None
         self.size_skew = 0  # bytes added to every size `ls` reports
+        # True plays a server without posix-rename@openssh.com: a rename onto
+        # an existing file is refused, as SFTP version 3 specifies.
+        self.legacy_rename = False
+        self.absent_during_publish: list[str] = []  # destinations seen missing mid-batch
 
     def _long_line(self, path, size):
         return f"-rw-r--r--    1 u  g  {size + self.size_skew} Dec 28 16:30 {path}"
@@ -77,12 +81,16 @@ class FakeServer:
             return True, rows, ""
         if op == "rm":
             (path,) = args
+            if not path.endswith(sftph_main._UPLOAD_TMP_SUFFIX):
+                self.absent_during_publish.append(path)
             if path not in self.files:
                 return False, [], "Couldn't delete file: No such file or directory"
             del self.files[path]
             return True, [], ""
         if op == "rename":
             old, new = args
+            if self.legacy_rename and new in self.files:
+                return False, [], f'Couldn\'t rename file "{old}" to "{new}": Failure'
             self.files[new] = self.files.pop(old)
             return True, [], ""
         if op == "cd":
@@ -208,3 +216,35 @@ def test_the_old_per_file_route_cost_about_three_times_as_many_calls(server, tmp
     for local, remote in files:
         sftph.upload(local, CRED, remote, progress=False)
     assert len(server.calls) >= 10 * 5
+
+
+def test_a_published_file_replaces_the_old_one_without_ever_being_absent(server, tmp_path):
+    """posix-rename overwrites in place: no rm of the destination, so no 404 window."""
+    files = _files(tmp_path, ROOT, 2)
+    for _local, remote in files:
+        server.files[remote] = 1
+    sftph.upload_many(files, CRED, archive=False)
+    for local, remote in files:
+        assert server.files[remote] == os.path.getsize(local)
+    assert server.absent_during_publish == []
+    assert len(server.calls) == 1 + 2 * 2
+    assert _no_temp_left(server)
+
+
+def test_a_server_without_posix_rename_gets_rm_then_rename(server, tmp_path):
+    server.legacy_rename = True
+    files = _files(tmp_path, ROOT, 1)
+    (local, remote), = files
+    server.files[remote] = 1
+    sftph.upload_many(files, CRED, archive=False)
+    assert server.files[remote] == os.path.getsize(local)
+    assert server.absent_during_publish == [remote]
+    assert _no_temp_left(server)
+
+
+def test_single_upload_publishes_by_atomic_rename(server, tmp_path):
+    (local, remote), = _files(tmp_path, ROOT, 1)
+    server.files[remote] = 1
+    sftph.upload(local, CRED, remote, progress=False)
+    assert server.files[remote] == os.path.getsize(local)
+    assert server.absent_during_publish == []

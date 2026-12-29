@@ -17,8 +17,9 @@ Here each file takes two calls, plus one listing per distinct directory:
 2. per file, one batch with the ``mkdir`` of every directory level not yet
    seen in this call, the ``put`` into the temp path and an ``ls`` of the
    temp file, whose size verifies the transfer;
-3. per file, one batch with the publish (``rm`` then ``rename``) and an
-   ``ls`` of the final path, which verifies the publish.
+3. per file, one batch with the publish (an atomic ``rename`` over the old
+   file, see :func:`sftp_helper.main._publish`) and an ``ls`` of the final
+   path, which verifies the publish.
 
 ``sftp -b`` stops at the first command that fails unless it carries a ``-``
 prefix, so a failed ``put`` never reaches its ``ls``, and a failed ``rename``
@@ -90,11 +91,7 @@ def _send(cred: dict, local_path: str, remote_path: str, new_levels: list[str]) 
         return False
     _m.METER.record(_m._target(cred), size, res.get("seconds", 0.0))
 
-    pub = _m._run_sftp(
-        cred,
-        [f'-rm "{remote_path}"', f'rename "{temp}" "{remote_path}"', f'ls -la "{remote_path}"'],
-        extra_env=_C_LOCALE,
-    )
+    pub = _m._publish(cred, temp, remote_path, extra_env=_C_LOCALE)
     if pub["code"] != 0:
         _m._raise_if_connect_error(pub["err"], cred, "upload publish")
         raise Exception(f"Failed to publish {remote_path}: {pub['err'].strip()}")
