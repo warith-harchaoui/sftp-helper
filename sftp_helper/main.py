@@ -1877,15 +1877,47 @@ def _sftp_list(cred: dict, remote_path: str, *, recursive: bool = False) -> list
     return entries
 
 
-def _sftp_walk_long(cred: dict, remote_path: str) -> dict[str, dict]:
-    """Recursively stat every **file** under ``remote_path`` in one pass.
+#: Directories listed in one ``sftp -b`` batch by :func:`_sftp_walk_long`.
+_WALK_DIRS_PER_CALL = 100
 
-    Unlike :func:`_sftp_list`'s recursive mode (one ``cd`` probe per entry,
-    kept as-is for that already-tested code path), this walks using
-    :func:`_sftp_ls_long`, which gets the file/directory distinction *and*
-    size/mtime from the same ``ls -l`` call that lists a directory's
-    entries — one round trip per directory level instead of one per entry,
-    and it fills in the stat data :func:`list_dir_stat` needs for free.
+
+def _sftp_ls_long_many(cred: dict, directories: list[str]) -> list[list[dict]]:
+    """Children of each of ``directories``, in one ``sftp`` call.
+
+    OpenSSH's batch mode echoes each command as ``sftp> <command>`` before
+    its output, so the output splits back into one listing per directory, in
+    order. Every ``ls`` carries the ``-`` prefix: a directory that vanished
+    since its parent was listed gives an empty listing instead of stopping
+    the batch.
+    """
+    commands = [f'-ls -la "{d}"' for d in directories]
+    res = _run_sftp(cred, commands, extra_env={"LC_ALL": "C", "LANG": "C"})
+    if res["code"] != 0 or res["err"].strip():
+        _raise_if_connect_error(res["err"], cred, "directory listing")
+    listings: list[list[dict]] = []
+    for line in res["out"].splitlines():
+        if line.startswith("sftp> "):
+            listings.append([])
+            continue
+        parsed = _parse_ls_long_line(line)
+        if listings and parsed is not None and parsed["name"] not in (".", ".."):
+            listings[-1].append(parsed)
+    if len(listings) != len(directories):
+        raise Exception(
+            f"Batched listing of {len(directories)} directories returned {len(listings)} listings"
+        )
+    return listings
+
+
+def _sftp_walk_long(cred: dict, remote_path: str) -> dict[str, dict]:
+    """Recursively stat every **file** under ``remote_path``, one call per depth level.
+
+    Each listing comes from ``ls -la``, which gives the file/directory
+    distinction *and* size/mtime of every entry. The walk goes breadth
+    first: every directory found at one depth is listed in the same batch
+    (:func:`_sftp_ls_long_many`, at most ``_WALK_DIRS_PER_CALL`` per call).
+    A site of 294 directories six levels deep took 294 logins one directory
+    at a time; it now takes about six.
 
     Parameters
     ----------
@@ -1901,15 +1933,27 @@ def _sftp_walk_long(cred: dict, remote_path: str) -> dict[str, dict]:
         entry per **file** (directories are walked into, not listed).
     """
     out: dict[str, dict] = {}
-    for entry in _sftp_ls_long(cred, remote_path):
-        if entry["name"].startswith("."):
-            continue  # hidden entries stay out of a walk, as in list_dir and the local walk
-        child = f"{remote_path.rstrip('/')}/{entry['name']}"
-        if entry["is_dir"]:
-            for rel, stat in _sftp_walk_long(cred, child).items():
-                out[f"{entry['name']}/{rel}"] = stat
+    root = remote_path.rstrip("/") or "/"
+    level = [("", root)]
+    while level:
+        if len(level) == 1:
+            listings = [_sftp_ls_long(cred, level[0][1])]
         else:
-            out[entry["name"]] = {"size": entry["size"], "mtime": entry["mtime"]}
+            listings = []
+            for i in range(0, len(level), _WALK_DIRS_PER_CALL):
+                group = [d for _rel, d in level[i : i + _WALK_DIRS_PER_CALL]]
+                listings += _sftp_ls_long_many(cred, group)
+        deeper = []
+        for (rel, directory), entries in zip(level, listings, strict=True):
+            for entry in entries:
+                if entry["name"].startswith("."):
+                    continue  # hidden entries stay out of a walk, as in list_dir and the local walk
+                child_rel = f"{rel}/{entry['name']}" if rel else entry["name"]
+                if entry["is_dir"]:
+                    deeper.append((child_rel, f"{directory.rstrip('/')}/{entry['name']}"))
+                else:
+                    out[child_rel] = {"size": entry["size"], "mtime": entry["mtime"]}
+        level = deeper
     return out
 
 
@@ -2069,7 +2113,7 @@ def list_dir_stat(ftp_dir: str, cred: dict) -> dict[str, dict]:
 
     The bulk counterpart to :func:`stat`: builds a full ``{relative_path:
     {"size", "mtime"}}`` map for an entire remote tree in one pass (one
-    round trip per directory level, not per file), so a sync tool can decide
+    call per depth level, not per directory or file), so a sync tool can decide
     what to upload by comparing against local files entirely in memory —
     no per-file remote round trip needed.
 

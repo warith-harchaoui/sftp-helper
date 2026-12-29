@@ -56,6 +56,9 @@ class FakeServer:
         for name, size in self.files.items():
             if os.path.dirname(name) == path:
                 rows.append(self._long_line(name, size))
+        for sub in sorted(self.dirs):
+            if sub != path and os.path.dirname(sub) == path:
+                rows.append(f"drwxr-xr-x    2 u  g  4096 Dec 28 16:30 {sub}")
         return rows
 
     def _run(self, line):
@@ -91,6 +94,14 @@ class FakeServer:
         if op == "rename":
             old, new = args
             if self.legacy_rename and new in self.files:
+                return False, [], f'Couldn\'t rename file "{old}" to "{new}": Failure'
+            if old in self.dirs and new not in self.dirs:
+                moved = {d for d in self.dirs if d == old or d.startswith(old + "/")}
+                self.dirs = (self.dirs - moved) | {new + d[len(old):] for d in moved}
+                self.files = {(new + f[len(old):] if f.startswith(old + "/") else f): n
+                              for f, n in self.files.items()}
+                return True, [], ""
+            if old not in self.files or new in self.dirs:
                 return False, [], f'Couldn\'t rename file "{old}" to "{new}": Failure'
             self.files[new] = self.files.pop(old)
             return True, [], ""
@@ -235,7 +246,7 @@ def test_a_published_file_replaces_the_old_one_without_ever_being_absent(server,
 def test_a_server_without_posix_rename_gets_rm_then_rename(server, tmp_path):
     server.legacy_rename = True
     files = _files(tmp_path, ROOT, 1)
-    (local, remote), = files
+    ((local, remote),) = files
     server.files[remote] = 1
     sftph.upload_many(files, CRED, archive=False)
     assert server.files[remote] == os.path.getsize(local)
@@ -244,7 +255,7 @@ def test_a_server_without_posix_rename_gets_rm_then_rename(server, tmp_path):
 
 
 def test_single_upload_publishes_by_atomic_rename(server, tmp_path):
-    (local, remote), = _files(tmp_path, ROOT, 1)
+    ((local, remote),) = _files(tmp_path, ROOT, 1)
     server.files[remote] = 1
     sftph.upload(local, CRED, remote, progress=False)
     assert server.files[remote] == os.path.getsize(local)
@@ -303,3 +314,30 @@ def test_one_failed_put_does_not_stop_the_rest_of_its_chunk(server, tmp_path, mo
         local, remote = files[i]
         assert server.files[remote] == os.path.getsize(local)
     assert len(server.calls) == 1 + 2
+
+
+def test_list_dir_stat_lists_each_depth_in_one_call(server):
+    """294 directories cost 294 logins one at a time; a walk now costs one per depth."""
+    for lang in ("fr", "en"):
+        for i in range(30):
+            d = f"{ROOT}/{lang}/p{i}"
+            server.dirs.update({f"{ROOT}/{lang}", d, f"{d}/img"})
+            server.files[f"{d}/index.html"] = 10 + i
+            server.files[f"{d}/img/a.png"] = 100
+    server.files[f"{ROOT}/index.html"] = 5
+    tree = sftph.list_dir_stat(ROOT, CRED)
+    assert len(tree) == 1 + 2 * 30 * 2
+    assert tree["fr/p7/index.html"]["size"] == 17
+    assert tree["en/p0/img/a.png"]["size"] == 100
+    # The root, then fr+en, then 60 pages, then 60 img folders.
+    assert len(server.calls) == 4
+
+
+def test_a_walk_level_wider_than_one_call_is_split(server, monkeypatch):
+    monkeypatch.setattr(sftph_main, "_WALK_DIRS_PER_CALL", 7)
+    for i in range(20):
+        server.dirs.add(f"{ROOT}/d{i}")
+        server.files[f"{ROOT}/d{i}/x.txt"] = i
+    tree = sftph.list_dir_stat(ROOT, CRED)
+    assert len(tree) == 20
+    assert len(server.calls) == 1 + 3  # the root, then 20 directories in 7 + 7 + 6
