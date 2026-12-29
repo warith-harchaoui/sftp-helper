@@ -12,6 +12,7 @@ import pytest
 
 import sftp_helper as sftph
 from sftp_helper import main as sftph_main
+from sftp_helper import batch_upload
 from sftp_helper.batch_upload import _levels
 
 # The site root on the simulated server, and every directory above it.
@@ -134,12 +135,12 @@ def _no_temp_left(server):
     return not [p for p in server.files if p.endswith(sftph_main._UPLOAD_TMP_SUFFIX)]
 
 
-def test_ten_files_in_one_directory_take_one_listing_plus_two_calls_each(server, tmp_path):
-    """The 28/12 run on Gandi cost about 6.4 calls per file; this is 2.1."""
+def test_ten_files_in_one_directory_take_one_listing_plus_two_calls(server, tmp_path):
+    """The 28/12 run on Gandi cost about 6.4 calls per file; ten files now cost three."""
     files = _files(tmp_path, ROOT, 10)
     result = sftph.upload_many(files, CRED, archive=False)
     assert result == dict(files)
-    assert len(server.calls) == 1 + 10 * 2
+    assert len(server.calls) == 1 + 2
     for local, remote in files:
         assert server.files[remote] == os.path.getsize(local)
     assert _no_temp_left(server)
@@ -150,7 +151,7 @@ def test_ten_files_in_one_directory_take_one_listing_plus_two_calls_each(server,
 def test_a_new_directory_is_created_once_inside_the_first_put(server, tmp_path):
     files = _files(tmp_path, f"{ROOT}/livre/chapitres/fr", 10)
     sftph.upload_many(files, CRED, archive=False)
-    assert len(server.calls) == 1 + 10 * 2
+    assert len(server.calls) == 1 + 2
     mkdir_batches = [b for b in server.calls if any("mkdir" in c for c in b)]
     assert len(mkdir_batches) == 1  # the first file's put batch, nothing after
     assert f"{ROOT}/livre/chapitres/fr" in server.dirs
@@ -163,7 +164,7 @@ def test_two_directories_cost_one_listing_each(server, tmp_path):
         tmp_path, f"{ROOT}/b", 4, prefix="b"
     )
     sftph.upload_many(files, CRED, archive=False)
-    assert len(server.calls) == 2 + 7 * 2
+    assert len(server.calls) == 2 + 2  # one chunk holds both directories
 
 
 def test_overwrite_false_skips_present_files_from_the_listing(server, tmp_path):
@@ -195,8 +196,8 @@ def test_a_size_mismatch_hands_the_file_to_upload(server, tmp_path, monkeypatch)
     )
     sftph.upload_many(files, CRED, archive=False)
     assert handed == [local for local, _remote in files]
-    # Listing, then one put batch per file: the publish is never reached.
-    assert len(server.calls) == 1 + 2
+    # Listing, then the chunk's put batch: no file staged, no publish batch.
+    assert len(server.calls) == 1 + 1
 
 
 def test_a_connection_error_stops_the_batch_at_once(server, tmp_path, monkeypatch):
@@ -227,7 +228,7 @@ def test_a_published_file_replaces_the_old_one_without_ever_being_absent(server,
     for local, remote in files:
         assert server.files[remote] == os.path.getsize(local)
     assert server.absent_during_publish == []
-    assert len(server.calls) == 1 + 2 * 2
+    assert len(server.calls) == 1 + 2
     assert _no_temp_left(server)
 
 
@@ -248,3 +249,57 @@ def test_single_upload_publishes_by_atomic_rename(server, tmp_path):
     sftph.upload(local, CRED, remote, progress=False)
     assert server.files[remote] == os.path.getsize(local)
     assert server.absent_during_publish == []
+
+
+def test_chunks_are_bounded_in_files(server, tmp_path, monkeypatch):
+    monkeypatch.setattr(batch_upload, "_CHUNK_FILES", 4)
+    files = _files(tmp_path, ROOT, 10)
+    sftph.upload_many(files, CRED, archive=False)
+    assert len(server.calls) == 1 + 3 * 2  # chunks of 4, 4 and 2
+    assert all(server.files[remote] == os.path.getsize(local) for local, remote in files)
+
+
+def test_chunks_are_bounded_in_bytes(server, tmp_path, monkeypatch):
+    monkeypatch.setattr(batch_upload, "_CHUNK_BYTES", 20)
+    files = _files(tmp_path, ROOT, 3)  # 8, 16 and 24 bytes
+    sftph.upload_many(files, CRED, archive=False)
+    assert len(server.calls) == 1 + 3 * 2  # 8+16 > 20: each file alone, the last too big
+    assert _no_temp_left(server)
+
+
+def test_two_files_with_one_name_never_share_a_chunk(server, tmp_path):
+    server.dirs.update({f"{ROOT}/fr", f"{ROOT}/en"})
+    (tmp_path / "fr").mkdir()
+    (tmp_path / "en").mkdir()
+    files = []
+    for lang, body in (("fr", b"bonjour"), ("en", b"hello, world")):
+        local = tmp_path / lang / "index.html"
+        local.write_bytes(body)
+        files.append((str(local), f"{ROOT}/{lang}/index.html"))
+    sftph.upload_many(files, CRED, archive=False)
+    assert len(server.calls) == 2 + 2 * 2
+    assert server.files[f"{ROOT}/fr/index.html"] == 7
+    assert server.files[f"{ROOT}/en/index.html"] == 12
+
+
+def test_one_failed_put_does_not_stop_the_rest_of_its_chunk(server, tmp_path, monkeypatch):
+    files = _files(tmp_path, ROOT, 4)
+    broken = files[1][1] + sftph_main._UPLOAD_TMP_SUFFIX
+    run = server._run
+
+    def flaky(line):
+        if line.startswith("put") and line.endswith(f'"{broken}"'):
+            return False, [], "remote write failed: Failure"
+        return run(line)
+
+    monkeypatch.setattr(server, "_run", flaky)
+    handed = []
+    monkeypatch.setattr(
+        sftph_main, "upload", lambda local, _c, addr, **k: handed.append(local) or addr
+    )
+    sftph.upload_many(files, CRED, archive=False)
+    assert handed == [files[1][0]]
+    for i in (0, 2, 3):
+        local, remote = files[i]
+        assert server.files[remote] == os.path.getsize(local)
+    assert len(server.calls) == 1 + 2
