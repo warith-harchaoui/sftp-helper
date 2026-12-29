@@ -97,9 +97,11 @@ class FakeServer:
                 return False, [], f'Couldn\'t rename file "{old}" to "{new}": Failure'
             if old in self.dirs and new not in self.dirs:
                 moved = {d for d in self.dirs if d == old or d.startswith(old + "/")}
-                self.dirs = (self.dirs - moved) | {new + d[len(old):] for d in moved}
-                self.files = {(new + f[len(old):] if f.startswith(old + "/") else f): n
-                              for f, n in self.files.items()}
+                self.dirs = (self.dirs - moved) | {new + d[len(old) :] for d in moved}
+                self.files = {
+                    (new + f[len(old) :] if f.startswith(old + "/") else f): n
+                    for f, n in self.files.items()
+                }
                 return True, [], ""
             if old not in self.files or new in self.dirs:
                 return False, [], f'Couldn\'t rename file "{old}" to "{new}": Failure'

@@ -46,11 +46,15 @@ __all__ = [
     "remote_stat",
     "upload_many",
     "download_many",
+    "rename",
+    "rename_many",
     "SFTPConnectionError",
+    "SFTPRenameError",
 ]
 
 from .main import (
     SFTPConnectionError,
+    SFTPRenameError,
     credentials,
     delete,
     download,
@@ -64,6 +68,8 @@ from .main import (
     remote_file_exists,
     remote_stat,
     remote_tempfile,
+    rename,
+    rename_many,
     strip_sftp_path,
     upload,
     upload_many,

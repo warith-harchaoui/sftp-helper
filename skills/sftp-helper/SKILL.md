@@ -3,7 +3,7 @@ name: sftp-helper
 description: >-
   Move files to and from an SFTP server. Upload one file or many, download one
   or many, check whether a remote file or directory exists, list a directory
-  (with or without stat), stat a remote path, create remote directories, mint
+  (with or without stat), stat a remote path, create or rename remote directories, mint
   a remote temporary path, delete a remote file, normalize a remote path, and
   strip an `sftp://` URL down to its path. Credentials come from a YAML / JSON
   / .env config or the environment, never from the skill. Use when the user
@@ -75,6 +75,7 @@ it in, and keep it out of version control.
 | List a remote directory | `sftp-helper list` | `list_dir`, `list_dir_stat` |
 | Size / mtime of a remote path | `sftp-helper remote-stat` | `remote_stat` |
 | Create remote directories | `sftp-helper mkdir` | `make_remote_directory` |
+| Rename or swap remote paths | `sftp-helper rename OLD NEW [OLD NEW ...]` | `rename`, `rename_many` |
 | A scratch path on the remote | `sftp-helper tempfile` | `remote_tempfile` |
 | Remove a remote file | `sftp-helper delete` | `delete` |
 | Tidy a remote path | `sftp-helper normalize-path` | `normalize_path` |

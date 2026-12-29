@@ -2240,6 +2240,81 @@ def delete(sftp_address: str, cred: dict) -> bool:
         raise Exception(f"Failed to delete SFTP file:\n\t{sftp_address}.\nError:\n\t{err}") from err
 
 
+class SFTPRenameError(Exception):
+    """A rename of :func:`rename_many` failed; the ones before it are done, the rest not sent.
+
+    Attributes
+    ----------
+    done : list of (str, str)
+        Pairs renamed before the failure, in order.
+    failed : (str, str)
+        The pair the server refused.
+    """
+
+    def __init__(self, message: str, *, done: list[tuple[str, str]], failed: tuple[str, str]):
+        super().__init__(message)
+        self.done = done
+        self.failed = failed
+
+
+def rename_many(pairs: list[tuple[str, str]], cred: dict) -> list[tuple[str, str]]:
+    """Rename remote files or directories, in order, in ONE ``sftp`` call.
+
+    The batch stops at the first rename the server refuses: what came before it
+    is done, what comes after is never sent. Swapping a published directory for
+    a staged one (``site`` → ``site.bak``, then ``site.next`` → ``site``) is
+    therefore one login, and the second move never runs if the first failed.
+
+    Parameters
+    ----------
+    pairs : list of (str, str)
+        ``(old, new)`` addresses, full ``sftp://`` or plain remote paths. A
+        directory moves with everything under it. On a server with
+        ``posix-rename@openssh.com`` (OpenSSH), a file ``new`` that already
+        exists is replaced; an existing directory ``new`` is refused.
+    cred : dict
+        Credentials dict.
+
+    Returns
+    -------
+    list of (str, str)
+        The resolved ``(old, new)`` remote paths, all renamed.
+
+    Raises
+    ------
+    SFTPConnectionError
+        If the server could not be reached or refused the login: nothing renamed.
+    SFTPRenameError
+        If a rename was refused; ``done`` lists the ones that went through.
+    """
+    resolved = [(strip_sftp_path(old, cred), strip_sftp_path(new, cred)) for old, new in pairs]
+    if not resolved:
+        return []
+    res = _run_sftp(cred, [f'rename "{old}" "{new}"' for old, new in resolved])
+    if res["code"] == 0:
+        logger.info(f"Renamed {len(resolved)} remote path(s) in one call")
+        return resolved
+    _raise_if_connect_error(res["err"], cred, "rename")
+    # sftp -b echoes each command as it runs it: the last echoed rename is the refused one.
+    sent = sum(1 for line in res["out"].splitlines() if line.startswith("sftp> rename"))
+    index = min(max(sent - 1, 0), len(resolved) - 1)
+    old, new = resolved[index]
+    raise SFTPRenameError(
+        f"Remote rename refused: {old} -> {new}\n\t{res['err'].strip()}\n"
+        f"{index} rename(s) done before it, {len(resolved) - index - 1} not sent",
+        done=resolved[:index],
+        failed=resolved[index],
+    )
+
+
+def rename(old: str, new: str, cred: dict) -> str:
+    """Rename one remote file or directory; returns the new remote path.
+
+    See :func:`rename_many`, which this calls with a single pair.
+    """
+    return rename_many([(old, new)], cred)[0][1]
+
+
 def _local_walk_files(folder: str) -> list[tuple[str, str]]:
     """Every non-hidden file under ``folder``, paired with its ``folder``-relative POSIX path.
 

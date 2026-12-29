@@ -82,10 +82,11 @@ from . import (
     remote_file_exists,
     remote_stat,
     remote_tempfile,
+    rename_many,
     strip_sftp_path,
     upload,
 )
-from .main import redacted
+from .main import SFTPRenameError, redacted
 
 # ---------------------------------------------------------------------------
 # App factory + shared plumbing
@@ -530,6 +531,29 @@ def mkdir_endpoint(
     cred = _cred_or_503()
     make_remote_directory(remote, cred)
     return JSONResponse({"created": True, "remote": remote})
+
+
+@app.post("/rename", tags=["actions"])
+def rename_endpoint(
+    old: list[str] = Form(..., description="Remote paths to rename, in order."),
+    new: list[str] = Form(..., description="Their new remote paths, same order."),
+) -> JSONResponse:
+    """Rename remote files or directories in one connection, stopping at the first refusal."""
+    if len(old) != len(new):
+        raise ValueError(f"{len(old)} old path(s) for {len(new)} new one(s)")
+    cred = _cred_or_503()
+    try:
+        done = rename_many(list(zip(old, new, strict=True)), cred)
+    except SFTPRenameError as exc:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": str(exc),
+                "done": [list(p) for p in exc.done],
+                "failed": list(exc.failed),
+            },
+        )
+    return JSONResponse({"renamed": [list(p) for p in done]})
 
 
 @app.post("/tempfile", tags=["actions"])

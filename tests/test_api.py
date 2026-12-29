@@ -566,3 +566,27 @@ def test_the_batch_writer_states_its_encoding() -> None:
     assert 'os.fdopen(fd, "w", encoding="utf-8") as fout' in source, (
         "the sftp batch file is written without an explicit encoding again"
     )
+
+
+def test_rename_sends_the_pairs_in_order(client, authed, monkeypatch):
+    import sftp_helper.api as api_mod
+
+    seen = []
+    monkeypatch.setattr(api_mod, "rename_many", lambda pairs, cred: seen.extend(pairs) or pairs)
+    r = client.post("/rename", data={"old": ["/a", "/b.next"], "new": ["/a.bak", "/b"]})
+    assert r.status_code == 200
+    assert seen == [("/a", "/a.bak"), ("/b.next", "/b")]
+
+
+def test_a_refused_rename_answers_409_with_what_was_done(client, authed, monkeypatch):
+    import sftp_helper.api as api_mod
+    from sftp_helper import main as sftph_main
+
+    def refuse(pairs, cred):
+        raise sftph_main.SFTPRenameError("refused", done=[pairs[0]], failed=pairs[1])
+
+    monkeypatch.setattr(api_mod, "rename_many", refuse)
+    r = client.post("/rename", data={"old": ["/a", "/b.next"], "new": ["/a.bak", "/b"]})
+    assert r.status_code == 409
+    assert r.json()["done"] == [["/a", "/a.bak"]]
+    assert r.json()["failed"] == ["/b.next", "/b"]

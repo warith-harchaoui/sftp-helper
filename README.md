@@ -64,6 +64,10 @@ PyPI's release history and this repository's `CHANGELOG.md`, not from a marketin
   file** (`remote_stat`).
 - **Create remote directories** with `mkdir -p` semantics
   (`make_remote_directory`): every missing intermediate level is created.
+- **Rename remote files or directories** (`rename`, `rename_many`): every pair goes in
+  one `sftp` call, in order, and the batch stops at the first refusal. Swapping a live
+  directory for a staged one (`site` to `site.bak`, then `site.next` to `site`) costs one
+  login; `SFTPRenameError` lists the renames done before the refusal.
 - **Path helpers**: `normalize_path` (single leading `/`, no trailing `/`) and
   `strip_sftp_path` (drop a leading `sftp://user@host:port`, never a host
   name found deeper in the path).

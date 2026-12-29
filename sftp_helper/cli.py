@@ -49,6 +49,7 @@ from . import (
     remote_file_exists,
     remote_stat,
     remote_tempfile,
+    rename_many,
     strip_sftp_path,
     upload,
 )
@@ -351,6 +352,33 @@ def mkdir(config_: str | None, remote: str) -> None:
     cred = credentials(config_)
     make_remote_directory(remote, cred)
     click.echo(remote)
+
+
+# ---------------------------------------------------------------------------
+# rename
+# ---------------------------------------------------------------------------
+
+
+@cli.command()
+@click.option(
+    "--config",
+    "config_",
+    default=None,
+    type=click.Path(),
+    help="Path to a JSON/YAML config file or dir.",
+)
+@click.argument("paths", nargs=-1, required=True)
+def rename(config_: str | None, paths: tuple[str, ...]) -> None:
+    """Rename remote files or directories: OLD NEW [OLD NEW ...], in one connection.
+
+    The renames run in order and stop at the first one the server refuses;
+    the ones after it are not sent.
+    """
+    if len(paths) % 2:
+        raise click.UsageError("give the paths in pairs: OLD NEW [OLD NEW ...]")
+    cred = credentials(config_)
+    for _old, new in rename_many(list(zip(paths[::2], paths[1::2], strict=True)), cred):
+        click.echo(new)
 
 
 # ---------------------------------------------------------------------------

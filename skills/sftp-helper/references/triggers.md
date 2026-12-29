@@ -27,6 +27,7 @@ purpose is a remote server), it is **not** an S3 client, **not** an SSH shell,
 | List a remote directory's entries | `sftp-helper list` | `list_dir` (`list_dir_stat` for size/mtime per entry) | `GET /list` |
 | Stat one remote file (size/mtime) | `sftp-helper remote-stat` | `remote_stat` | `GET /remote-stat` |
 | Create a remote dir (`mkdir -p`) | `sftp-helper mkdir` | `make_remote_directory` | `POST /mkdir` |
+| Rename or swap remote files / dirs, one connection, stop at the first refusal | `sftp-helper rename OLD NEW [OLD NEW ...]` | `rename`, `rename_many` | `POST /rename` |
 | Normalize a remote path | `sftp-helper normalize-path` | `normalize_path` | `GET /normalize-path` |
 | Strip `sftp://host` from an address | `sftp-helper strip-path` | `strip_sftp_path` | `GET /strip-path` |
 | Reserve a unique temp path + its URL (library: a `with` block that deletes it on exit; CLI / API: mint the name only, nothing is uploaded) | `sftp-helper tempfile` | `remote_tempfile` | `POST /tempfile` |

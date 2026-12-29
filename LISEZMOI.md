@@ -66,6 +66,11 @@ Rien ici n'est promis sans preuve à l'appui : ces chiffres viennent directement
   **stat d'un seul fichier distant** (`remote_stat`).
 - **Création de répertoires distants** avec la sémantique `mkdir -p`
   (`make_remote_directory`) : chaque niveau intermédiaire manquant est créé.
+- **Renommer des fichiers ou des répertoires distants** (`rename`, `rename_many`) :
+  toutes les paires partent dans un seul appel `sftp`, dans l'ordre, et le lot s'arrête
+  au premier refus. Échanger un répertoire en ligne contre sa version préparée (`site`
+  vers `site.bak`, puis `site.next` vers `site`) coûte une seule connexion ;
+  `SFTPRenameError` donne les renommages faits avant le refus.
 - **Helpers de chemin** : `normalize_path` (un seul `/` initial, pas de `/` final)
   et `strip_sftp_path` (retire un `sftp://user@hôte:port` de tête, jamais un
   nom d'hôte situé plus loin dans le chemin).
