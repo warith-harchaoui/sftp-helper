@@ -15,7 +15,8 @@ evening. Files now travel in chunks of at most ``_CHUNK_FILES`` files and
 ``_CHUNK_BYTES`` bytes, each chunk in two calls, plus one listing per
 distinct directory:
 
-1. one listing per parent directory, for the whole batch: it tells whether
+1. one listing per parent directory, for the whole batch, several parents
+   per call: it tells whether
    the directory exists, whether a partial temp file waits to be resumed and,
    with ``overwrite=False``, which files are already there with their size;
 2. per chunk, one batch with the ``mkdir`` of every directory level not yet
@@ -95,6 +96,28 @@ def _run_chunk(cred: dict, commands: list[str], context: str) -> dict:
     if res["code"] != 0 or res["err"].strip():
         _m._raise_if_connect_error(res["err"], cred, context)
     return res
+
+
+def _list_parents(cred: dict, parents: list[str]) -> dict[str, dict[str, int] | None]:
+    """``{parent: {name: size}}`` for every parent, ``None`` when it may not exist.
+
+    One parent costs one listing, as before. Several are listed together,
+    ``_m._WALK_DIRS_PER_CALL`` per call: a site with 294 directories took
+    294 listings before its first ``put``. A batched ``ls`` of a missing
+    directory prints nothing, as an empty one does, so an empty listing
+    counts as "may not exist": the ``mkdir`` of its chunk carries the ``-``
+    prefix and costs nothing if the directory is there.
+    """
+    if len(parents) == 1:
+        return {parents[0]: _list_parent(cred, parents[0])}
+    listings: dict[str, dict[str, int] | None] = {}
+    step = _m._WALK_DIRS_PER_CALL
+    for i in range(0, len(parents), step):
+        group = parents[i : i + step]
+        for parent, entries in zip(group, _m._sftp_ls_long_many(cred, group), strict=True):
+            files = {e["name"]: e["size"] for e in entries if not e["is_dir"]}
+            listings[parent] = files if entries else None
+    return listings
 
 
 def _send_chunk(cred: dict, chunk: list[tuple[str, str, int]], new_levels: list[str]) -> set[str]:
@@ -184,23 +207,28 @@ def upload_each(
     Exception
         If a handed-over file fails in :func:`sftp_helper.main.upload`.
     """
-    listings: dict[str, dict[str, int] | None] = {}
     ensured: set[str] = set()  # directory levels known to exist during this call
     results: dict[str, str] = {}
     address: dict[str, str] = {}
     candidates: list[tuple[str, str, int]] = []
     handed: list[str] = []
+    remote = {}
     for local_path, sftp_address in files:
         _m._assert_safe_path(local_path, what="local path")
+        remote[local_path] = _m.strip_sftp_path(sftp_address, cred)
+        address[local_path] = sftp_address
+    parents = list(dict.fromkeys(posixpath.dirname(r) or "/" for r in remote.values()))
+    listings = _list_parents(cred, parents)
+    for parent, listing in listings.items():
+        if listing is not None:
+            ensured.update(_levels(parent))
+
+    for local_path, _sftp_address in files:
         local_size = os.path.getsize(local_path)
-        remote_path = _m.strip_sftp_path(sftp_address, cred)
+        remote_path = remote[local_path]
         parent, name = posixpath.split(remote_path)
         parent = parent or "/"
-        address[local_path] = sftp_address
-        if parent not in listings:
-            listings[parent] = _list_parent(cred, parent)
-            if listings[parent] is not None:
-                ensured.update(_levels(parent))
+        sftp_address = address[local_path]
         present = listings[parent] or {}
 
         if not overwrite and present.get(name) == local_size:

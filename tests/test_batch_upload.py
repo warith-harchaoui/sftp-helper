@@ -171,13 +171,13 @@ def test_a_new_directory_is_created_once_inside_the_first_put(server, tmp_path):
     assert all(server.files[remote] for _local, remote in files)
 
 
-def test_two_directories_cost_one_listing_each(server, tmp_path):
+def test_two_directories_are_listed_in_one_call(server, tmp_path):
     server.dirs.update({f"{ROOT}/a", f"{ROOT}/b"})
     files = _files(tmp_path, f"{ROOT}/a", 3, prefix="a") + _files(
         tmp_path, f"{ROOT}/b", 4, prefix="b"
     )
     sftph.upload_many(files, CRED, archive=False)
-    assert len(server.calls) == 2 + 2  # one chunk holds both directories
+    assert len(server.calls) == 1 + 2  # one listing call, one chunk for both
 
 
 def test_overwrite_false_skips_present_files_from_the_listing(server, tmp_path):
@@ -290,7 +290,7 @@ def test_two_files_with_one_name_never_share_a_chunk(server, tmp_path):
         local.write_bytes(body)
         files.append((str(local), f"{ROOT}/{lang}/index.html"))
     sftph.upload_many(files, CRED, archive=False)
-    assert len(server.calls) == 2 + 2 * 2
+    assert len(server.calls) == 1 + 2 * 2
     assert server.files[f"{ROOT}/fr/index.html"] == 7
     assert server.files[f"{ROOT}/en/index.html"] == 12
 
@@ -343,3 +343,14 @@ def test_a_walk_level_wider_than_one_call_is_split(server, monkeypatch):
     tree = sftph.list_dir_stat(ROOT, CRED)
     assert len(tree) == 20
     assert len(server.calls) == 1 + 3  # the root, then 20 directories in 7 + 7 + 6
+
+
+def test_a_missing_parent_among_several_is_created_by_its_chunk(server, tmp_path):
+    server.dirs.add(f"{ROOT}/a")
+    files = _files(tmp_path, f"{ROOT}/a", 2, prefix="a") + _files(
+        tmp_path, f"{ROOT}/new/deep", 2, prefix="n"
+    )
+    sftph.upload_many(files, CRED, archive=False)
+    assert {f"{ROOT}/new", f"{ROOT}/new/deep"} <= server.dirs
+    assert all(server.files[remote] == os.path.getsize(local) for local, remote in files)
+    assert len(server.calls) == 1 + 2
