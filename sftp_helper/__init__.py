@@ -49,11 +49,13 @@ __all__ = [
     "rename",
     "rename_many",
     "SFTPConnectionError",
+    "SFTPError",
     "SFTPRenameError",
 ]
 
 from .main import (
     SFTPConnectionError,
+    SFTPError,
     SFTPRenameError,
     credentials,
     delete,

@@ -53,9 +53,13 @@ PyPI's release history and this repository's `CHANGELOG.md`, not from a marketin
   - **Destination.** Pass an explicit `sftp://host/path`, or omit it (single file only) to get a deterministic **content-hashed** name under `sftp_destination_path` — identical bytes de-duplicate to the same path.
   - **Directories travel as one stream.** `upload_many` packs and ships a single tar archive (one `put` plus one remote `tar` extraction) whenever the server accepts exec, instead of one round trip per file. A server that runs no command (Gandi Simple Hosting, any `ForceCommand internal-sftp` account) gets the files over one shared connection. They go in chunks of up to 50 files or 32 MiB, each chunk in two `sftp` calls, plus one listing per directory. A lone file skips the archive.
   - **Knobs.** `overwrite=False` skips destinations already present with a matching size (incremental sync), `resume=False` discards a stale partial transfer instead of continuing it, `progress=False` suppresses the progress bar.
+  - **Content check.** Given `sha256=`, the library hashes the local file before sending it. When the server runs commands, it then hashes the transferred copy (`sha256sum` or `shasum -a 256`) before that copy takes its final name. On an SFTP-only account the check stops at the size, with a warning.
+  - **Batches resume too.** The archive of `upload_many` takes its name from the files it holds. After a cut, the next call with the same files continues the partial archive instead of sending it again.
 - **Download** a remote file **or directory** to disk (defaults to the remote
   basename for a single file), archive-accelerated the same way via
-  `download_many`, with the same `overwrite`/`resume`/`progress` knobs.
+  `download_many`, with the same `overwrite`/`resume`/`progress` knobs plus
+  `sha256=`. A `.part` left by an earlier version of the remote file is
+  dropped, not continued.
 - **Delete** a remote file, **idempotent**: removing an absent file succeeds.
 - **Existence checks** for a remote **file** (`remote_file_exists`) and a remote
   **directory** (`remote_dir_exist`).
@@ -329,7 +333,7 @@ import sftp_helper as sftph
 sftp-helper upload      --config settings.yaml --input local.txt --remote /uploads/local.txt
 sftp-helper upload      --config settings.yaml --input ./local_dir --remote /uploads/dir
 sftp-helper download    --config settings.yaml --remote /uploads/local.txt --output out.txt
-sftp-helper exists      --config settings.yaml --remote /uploads/local.txt
+sftp-helper exists      --config settings.yaml --remote /uploads/local.txt --json   # {"ok", "data", "error"}
 sftp-helper list        --config settings.yaml --remote /uploads --recursive
 sftp-helper remote-stat --config settings.yaml --remote /uploads/local.txt
 sftp-helper mkdir       --config settings.yaml --remote /uploads/a/b/c

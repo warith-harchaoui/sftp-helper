@@ -7,7 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking)
+
+- **The command line keeps the suite's JSON contract.** `remote-stat`, `tempfile` and `show-credentials` print one envelope, `{"ok": true, "data": ..., "error": null}`, in place of the bare object. A script reads `.data.size` where it read `.size`. `remote-stat` of an absent path prints `"data": null` and still exits 1. The other commands keep their plain line and take `--json` to print the envelope. A failure under `--json` prints `{"ok": false, "data": null, "error": {"type", "message"}}` on stdout.
+- **`exists` and `dir-exists` exit 2 when the check could not run.** They exit 0 for yes and 1 for no, as before. A check that raised (refused login, unreachable host) used to exit 1 too, so a script could not tell "absent" from "could not ask".
+
 ### Added
+
+- **`sha256=` on `upload`.** The local file is hashed first, so a file with another digest stops before its first byte leaves. When the server runs commands, it then hashes the transferred copy with `sha256sum` (GNU, BusyBox) or `shasum -a 256` (macOS, BSD) before the copy takes its final name. A mismatch raises `ValueError` and leaves the destination untouched. An SFTP-only account checks the size alone and logs a warning. With `overwrite=False`, a remote file of the right size counts as in place only when the server's digest matches.
+- **`SFTPError`, exported by `sftp_helper`.** The failures the library raises on its own now use it, in place of a bare `Exception`. `SFTPConnectionError` and `SFTPRenameError` subclass it. Since it subclasses `Exception`, an existing `except Exception` still catches it.
 
 - **`rename` and `rename_many`, with `sftp-helper rename` and a `/rename` route.** The public API could not rename a remote file or directory, so swapping a published directory for a staged one meant calling the private `_run_sftp`. `rename_many` sends every pair in one `sftp` call, in order. The batch stops at the first refusal, so in a swap the second move never runs if the first one failed. `SFTPRenameError` lists the renames done before the refusal and the pair that was refused. A directory moves with everything under it.
 - **`list_dir_stat` lists a whole depth level in one call.** The walk goes breadth first, with up to 100 directories per `sftp` batch. A site of 294 directories six levels deep took 294 logins, one directory at a time. It now takes about six.
@@ -16,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A download no longer joins two versions of a file.** `reget` continues a `.part` file from its size, whatever it holds. A file rewritten on the server between two calls got the new tail appended to the old head. The remote file's size and mtime now live in `<local_path>.part.meta`. Before `reget`, a `.part` is dropped when that record differs or is missing. `ls -l` dates a recent file to the minute, so `sha256=` remains the only proof of content.
+- **A batch upload resumes after a cut.** Until now the archive of `upload_many` had a random name. `tarfile` also stamped its gzip header with the current time, so each call built a new archive. A failure also deleted the partial. The name now comes from the batch (names, sizes, mtimes, gzip level). The gzip header holds no date, while a failed upload or extraction keeps the remote archive for the next call with the same files. A finished extraction removes it.
 - **A published file stays online while it is replaced.** An upload used to remove the old file, then rename the temp file onto it, so between the two commands the destination did not exist: a 404 on a web host, or a site served without its `.htaccess`. The publish now sends `rename` alone, which OpenSSH carries out with the server's `posix-rename@openssh.com` extension (Gandi's 8.4p1 offers it), so the old file is replaced in one step. A server without the extension refuses to rename onto an existing file. Only then is the old file removed and the rename sent again. The publish still costs one call per file.
 
 ### Changed
@@ -28,7 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A permanent error is no longer retried.** An unknown host name, an untrusted host key or a refused login raises `SFTPConnectionError` at the first attempt of an upload or a download. Four attempts cost 24 s per typo. Retrying a refused login also trips a server's lockout.
 - **`sftp-helper-mcp` listens on port 8007 by default, instead of 8000.** Nine bricks of the suite shared port 8000, so no two of them ran side by side. The suite's Code Mode gateway, one MCP endpoint in front of every running brick, found none of them to reach. `--port` and `SFTP_HELPER_PORT` choose another port as before.
-- **The Windows console fix comes from os-helper.** The cp1252 fix of the previous release now calls os-helper's `console_never_refuses_a_character()` in place of a local copy of that function. os-helper 4.3.0 is the new minimum.
+- **The Windows console fix comes from os-helper.** The cp1252 fix of the previous release now calls os-helper's `console_never_refuses_a_character()` in place of a local copy of that function. os-helper 4.4.0 is the new minimum: its `envelope` module holds the JSON contract, while its `sha256_file` replaces a local copy.
+- **No upper bound on any dependency.** `click`, `os-helper`, `fastapi`, `uvicorn`, `python-multipart`, `fastmcp` and `pytest-cov` keep their floor and lose their cap, which refused a newer release with no recorded reason. The test suite passes against os-helper 5.0.0.
 - **The MCP (Model Context Protocol) surface runs on FastMCP.** Installing the `[mcp]` extra now pulls `fastmcp` in place of `fastapi-mcp` and its `mcp<2` cap, which clashed with every package needing version 2 of the `mcp` library. Python 3.11 and later get fastmcp 4, built on `mcp` 2.x, while Python 3.10 gets fastmcp 3, which stays on `mcp` 1.x. Every HTTP route is published as a tool at the same `/mcp` path, as before.
 
 ### Fixed

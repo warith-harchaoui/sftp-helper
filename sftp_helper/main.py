@@ -34,6 +34,8 @@ Author:
 # supported interpreters (3.10+) without importing them at runtime.
 from __future__ import annotations
 
+import contextlib
+import gzip
 import hashlib
 import logging
 import os
@@ -180,12 +182,22 @@ def _is_permanent(err: BaseException) -> bool:
     return any(marker in str(err) for marker in _PERMANENT_ERROR_MARKERS)
 
 
-class SFTPConnectionError(Exception):
+class SFTPError(Exception):
+    """A transfer, listing or command the SFTP server failed or refused.
+
+    Every failure this module raises on its own is one of these, so a caller
+    (the CLI's JSON envelope among them) tells "the server said no" from a
+    bug. A subclass of ``Exception``: an existing ``except Exception`` still
+    catches it.
+    """
+
+
+class SFTPConnectionError(SFTPError):
     """The server was never reached, or refused the login.
 
-    A subclass of ``Exception``, so every existing ``except Exception`` still
-    catches it; a caller who needs to tell "unreachable" from "file missing"
-    catches this one.
+    A subclass of :class:`SFTPError`, hence of ``Exception``, so every
+    existing ``except Exception`` still catches it; a caller who needs to
+    tell "unreachable" from "file missing" catches this one.
     """
 
 
@@ -435,7 +447,7 @@ def _require_sftp_binary() -> None:
             windows="Settings > Apps > Optional features > Add > 'OpenSSH Client' "
             "(or: Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0 in PowerShell as Administrator)",
         )
-        raise Exception(f"The OpenSSH 'sftp' client was not found on PATH. {hint}")
+        raise SFTPError(f"The OpenSSH 'sftp' client was not found on PATH. {hint}")
 
 
 def _target(cred: dict) -> str:
@@ -481,7 +493,7 @@ def _password_prefix(cred: dict) -> tuple[list[str], dict[str, str], bool]:
             windows="no native sshpass build exists — use WSL (same as the Linux "
             "commands above) or switch to SSH-key auth (see below)",
         )
-        raise Exception(
+        raise SFTPError(
             "sftp_passwd is set but the 'sshpass' helper is not installed.\n"
             f"  {hint}\n"
             "  (recommended, works on every OS with no extra install): switch to "
@@ -1094,15 +1106,6 @@ def _raise_if_connect_error(err: str, cred: dict, context: str) -> None:
 # exactly like ``download_file`` auto-suppresses its own.
 
 
-def _sha256_file(path: str, *, chunk_size: int = 1 << 20) -> str:
-    """Stream ``path`` through SHA-256 in fixed-size chunks (flat memory)."""
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for block in iter(lambda: fh.read(chunk_size), b""):
-            h.update(block)
-    return h.hexdigest()
-
-
 def _stderr_is_tty() -> bool:
     """Whether stderr is an interactive terminal — a seam kept for testability."""
     try:
@@ -1199,6 +1202,71 @@ def _run_sftp_with_progress(
     return result
 
 
+#: A lowercase or uppercase hex SHA-256 digest, as ``sha256sum`` and ``shasum`` print it.
+_SHA256_HEX = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _remote_sha256(cred: dict, remote_path: str) -> str | None:
+    """SHA-256 of a remote file, computed on the server; ``None`` when it cannot be.
+
+    GNU coreutils and BusyBox ship ``sha256sum``; macOS and the BSDs ship
+    ``shasum -a 256`` instead. Both print ``<digest>  <name>``. Only call
+    this once :func:`_probe_exec` said the server runs commands.
+
+    Parameters
+    ----------
+    cred : dict
+        Resolved credentials dict.
+    remote_path : str
+        Absolute remote path, already validated.
+
+    Returns
+    -------
+    str or None
+        The lowercase hex digest, ``None`` when neither tool answered with one.
+    """
+    quoted = shlex.quote(remote_path)
+    # One exec, two tools: the second runs only when the first is missing.
+    res = _run_ssh_exec(cred, f"{{ sha256sum {quoted} || shasum -a 256 {quoted}; }} 2>/dev/null")
+    first = (res["out"].split() or [""])[0]
+    return first.lower() if _SHA256_HEX.match(first) else None
+
+
+def _check_remote_sha256(cred: dict, temp_remote: str, remote_path: str, expected: str) -> None:
+    """Compare the uploaded temp file with ``expected`` before it is published.
+
+    Parameters
+    ----------
+    cred : dict
+        Resolved credentials dict.
+    temp_remote : str
+        The temp file the transfer wrote.
+    remote_path : str
+        Its final name, for the messages.
+    expected : str
+        Lowercase hex SHA-256 of the local file.
+
+    Raises
+    ------
+    ValueError
+        When the server's digest differs; the temp file is removed first, so
+        the next call sends the file again from zero.
+    """
+    # Without a shell (ForceCommand internal-sftp, a chroot) the server
+    # cannot hash anything: the size check already done is all there is.
+    actual = _remote_sha256(cred, temp_remote) if _probe_exec(cred) else None
+    if actual is None:
+        logger.warning(
+            f"{remote_path}: the server runs no sha256sum or shasum; checked by size only"
+        )
+        return
+    if actual != expected:
+        _run_sftp(cred, [f'-rm "{temp_remote}"'])
+        raise ValueError(
+            f"sha256 mismatch for {remote_path} on the server: expected {expected}, got {actual}"
+        )
+
+
 def _upload_resumable(
     cred: dict,
     local_path: str,
@@ -1208,6 +1276,7 @@ def _upload_resumable(
     retries: int,
     resume: bool = True,
     progress: bool = True,
+    sha256: str | None = None,
 ) -> None:
     """Upload ``local_path`` -> ``remote_path``: resumable, retried, atomic, size-verified.
 
@@ -1231,11 +1300,13 @@ def _upload_resumable(
     is removed first), ``reput`` only when a genuine smaller partial exists,
     and no transfer at all when it is already complete.
 
-    Note: like ``os_helper.download_file`` without a ``sha256`` pin, this
+    Without ``sha256``, like ``os_helper.download_file`` without a pin, this
     verifies *completeness* (size) but not byte-for-byte content — a
-    corruption that preserves length would slip through. Content hashing
-    would need a remote exec channel, which many SFTP-only accounts
-    (chrooted, ``ForceCommand internal-sftp``) do not expose.
+    corruption that preserves length would slip through. With ``sha256``,
+    the server hashes the temp file (``sha256sum`` or ``shasum -a 256``)
+    before it is published. That needs a remote exec channel, which many
+    SFTP-only accounts (chrooted, ``ForceCommand internal-sftp``) do not
+    expose: there, a warning says the check fell back to the size.
 
     Parameters
     ----------
@@ -1248,9 +1319,14 @@ def _upload_resumable(
     progress : bool, optional
         Show a bar on an interactive terminal (default ``True``). Forwarded
         to :func:`_run_sftp_with_progress`.
+    sha256 : str, optional
+        Lowercase hex SHA-256 of ``local_path``, checked on the server
+        before the publish when the server runs commands.
 
     Raises
     ------
+    ValueError
+        If the server's SHA-256 of the transfer differs from ``sha256``.
     Exception
         If every attempt fails, or the atomic publish fails. On total
         failure the temp remote file is left in place so a later call
@@ -1319,18 +1395,78 @@ def _upload_resumable(
     else:
         if last_err:
             _raise_if_connect_error(last_err, cred, "upload")
-        raise Exception(
+        raise SFTPError(
             f"Upload failed after {retries + 1} attempt(s): {local_path} -> {remote_path}. "
             f"Partial data kept at {temp_remote} for a future resumed retry."
         )
 
+    # Content check before the publish: a bad copy never takes the real name.
+    if sha256 is not None:
+        _check_remote_sha256(cred, temp_remote, remote_path, sha256)
+
     pub = _publish(cred, temp_remote, remote_path)
     if pub["code"] != 0:
         _raise_if_connect_error(pub["err"], cred, "upload publish")
-        raise Exception(f"Failed to publish {remote_path}: {pub['err'].strip()}")
+        raise SFTPError(f"Failed to publish {remote_path}: {pub['err'].strip()}")
     final = remote_stat(remote_path, cred)
     if not final or final["size"] != local_size:
-        raise Exception(f"Publish verification failed for {remote_path}")
+        raise SFTPError(f"Publish verification failed for {remote_path}")
+
+
+def _version_stamp(info: dict) -> str:
+    """One line naming a remote file's version: its size and its mtime.
+
+    Parameters
+    ----------
+    info : dict
+        What :func:`remote_stat` answered, ``{"size": int, "mtime": datetime or None}``.
+
+    Returns
+    -------
+    str
+        ``"<size> <ISO mtime>"``, ``"<size> None"`` when the listing gave no date.
+
+    Examples
+    --------
+    >>> from datetime import datetime, timezone
+    >>> _version_stamp({"size": 3, "mtime": datetime(2026, 1, 2, tzinfo=timezone.utc)})
+    '3 2026-01-02T00:00:00+00:00'
+    """
+    mtime = info.get("mtime")
+    return f"{info['size']} {mtime.isoformat() if mtime else None}"
+
+
+def _read_text(path: str) -> str | None:
+    """Content of a small local text file, stripped; ``None`` when it is missing.
+
+    Parameters
+    ----------
+    path : str
+        The file to read.
+
+    Returns
+    -------
+    str or None
+        Its text without surrounding whitespace.
+    """
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read().strip()
+    except FileNotFoundError:
+        return None
+
+
+def _drop_local(*paths: str) -> None:
+    """Delete those of ``paths`` that exist; a missing one is not an error.
+
+    Parameters
+    ----------
+    *paths : str
+        Local sidecar files.
+    """
+    for path in paths:
+        if os.path.exists(path):
+            os.remove(path)
 
 
 def _download_resumable(
@@ -1352,6 +1488,15 @@ def _download_resumable(
     ``os.replace``-d onto ``local_path`` once size-verified (and, if
     ``sha256`` is given, content-verified too — always possible here since
     the hash runs locally, unlike the upload side's remote-exec limitation).
+
+    The remote file's size and mtime are kept in ``<local_path>.part.meta``
+    while bytes arrive, the SFTP twin of the ETag bucket-helper pins. A
+    ``.part`` whose record names another size or mtime, or that has no
+    record, came from another version of the file: it is dropped before
+    ``reget``, which would otherwise append the new version's tail to the old
+    version's head. ``ls -l`` gives minute precision for recent files, so a
+    rewrite to the same size within the same minute goes unseen; ``sha256``
+    closes that gap.
 
     Parameters
     ----------
@@ -1382,10 +1527,12 @@ def _download_resumable(
     # same reasoning.
     _assert_safe_path(local_path, what="local path")
     part_path = local_path + ".part"
-    if not resume and os.path.exists(part_path):
-        os.remove(part_path)
+    meta_path = part_path + ".meta"
+    if not resume:
+        _drop_local(part_path, meta_path)
 
     def probe() -> int | None:
+        """Bytes in the sidecar so far: the bar's position and reget's offset."""
         return os.path.getsize(part_path) if os.path.exists(part_path) else 0
 
     try:
@@ -1395,6 +1542,17 @@ def _download_resumable(
             raise
         remote_info = None
     remote_size = remote_info["size"] if remote_info else None
+
+    # Pin the version a resume continues. Without a stat there is no version
+    # to compare with, so the sidecar is kept as it is (the behaviour before
+    # the record existed).
+    if remote_info is not None:
+        stamp = _version_stamp(remote_info)
+        if os.path.exists(part_path) and _read_text(meta_path) != stamp:
+            logger.info(f"'{part_path}' belongs to another version of {remote_path}; restarting")
+            _drop_local(part_path)
+        with open(meta_path, "w", encoding="utf-8") as fh:
+            fh.write(stamp)
 
     last_err = ""
     for attempt in range(retries + 1):
@@ -1426,21 +1584,23 @@ def _download_resumable(
     else:
         if last_err:
             _raise_if_connect_error(last_err, cred, "download")
-        raise Exception(
+        raise SFTPError(
             f"Download failed after {retries + 1} attempt(s): {remote_path} -> {local_path}. "
             f"Partial data kept at {part_path} for a future resumed retry."
         )
 
     digest = ""
     if sha256 is not None:
-        digest = _sha256_file(part_path)
+        digest = osh.sha256_file(part_path)
         if digest != sha256.lower():
-            os.remove(part_path)
+            _drop_local(part_path, meta_path)
             raise ValueError(
                 f"sha256 mismatch for {remote_path}: expected {sha256.lower()}, got {digest}"
             )
 
     os.replace(part_path, local_path)
+    # The file is whole: its record has nothing left to pin.
+    _drop_local(meta_path)
     return {"bytes": os.path.getsize(local_path), "sha256": digest}
 
 
@@ -1470,7 +1630,7 @@ def get_client_sftp(cred: dict) -> Iterator[dict]:
     res = _run_sftp(cred, ['ls "/"'])
     if res["code"] != 0:
         _raise_if_connect_error(res["err"], cred, "connection")
-        raise Exception(f"Connection check failed:\n\t{res['err'].strip()}")
+        raise SFTPError(f"Connection check failed:\n\t{res['err'].strip()}")
     yield cred
 
 
@@ -1605,7 +1765,7 @@ def _sftp_exists(cred: dict, remote_path: str) -> bool:
     if any(marker in err for marker in _NOT_FOUND_MARKERS):
         return False
     _raise_if_connect_error(err, cred, "existence check")
-    raise Exception(f"Unexpected error probing {remote_path}:\n\t{err.strip()}")
+    raise SFTPError(f"Unexpected error probing {remote_path}:\n\t{err.strip()}")
 
 
 def _sftp_isdir(cred: dict, remote_path: str) -> bool:
@@ -1774,9 +1934,9 @@ def _sftp_ls_long(cred: dict, remote_path: str) -> list[dict]:
     if res["code"] != 0:
         err = res["err"]
         if any(marker in err for marker in _NOT_FOUND_MARKERS):
-            raise Exception(f"No such remote directory: {remote_path}")
+            raise SFTPError(f"No such remote directory: {remote_path}")
         _raise_if_connect_error(err, cred, "directory listing")
-        raise Exception(f"Unexpected error listing {remote_path}:\n\t{err.strip()}")
+        raise SFTPError(f"Unexpected error listing {remote_path}:\n\t{err.strip()}")
     entries = []
     for line in res["out"].splitlines():
         parsed = _parse_ls_long_line(line)
@@ -1811,9 +1971,9 @@ def _sftp_ls_flat(cred: dict, remote_path: str) -> list[str]:
     if res["code"] != 0:
         err = res["err"]
         if any(marker in err for marker in _NOT_FOUND_MARKERS):
-            raise Exception(f"No such remote directory: {remote_path}")
+            raise SFTPError(f"No such remote directory: {remote_path}")
         _raise_if_connect_error(err, cred, "directory listing")
-        raise Exception(f"Unexpected error listing {remote_path}:\n\t{err.strip()}")
+        raise SFTPError(f"Unexpected error listing {remote_path}:\n\t{err.strip()}")
     names = []
     for ln in res["out"].splitlines():
         ln = ln.strip()
@@ -1903,7 +2063,7 @@ def _sftp_ls_long_many(cred: dict, directories: list[str]) -> list[list[dict]]:
         if listings and parsed is not None and parsed["name"] not in (".", ".."):
             listings[-1].append(parsed)
     if len(listings) != len(directories):
-        raise Exception(
+        raise SFTPError(
             f"Batched listing of {len(directories)} directories returned {len(listings)} listings"
         )
     return listings
@@ -1985,7 +2145,7 @@ def remote_file_exists(sftp_address: str, cred: dict) -> bool:
     except SFTPConnectionError:
         raise  # keep the type: a caller tells unreachable from missing by it
     except Exception as err:
-        raise Exception(
+        raise SFTPError(
             f"Failed to check SFTP file existence for {sftp_address}.\nError: {err}"
         ) from err
 
@@ -2056,7 +2216,7 @@ def list_dir(ftp_dir: str, cred: dict, *, recursive: bool = False) -> list[str]:
     except SFTPConnectionError:
         raise  # keep the type: a caller tells unreachable from missing by it
     except Exception as err:
-        raise Exception(f"Failed to list SFTP directory {ftp_dir}.\nError: {err}") from err
+        raise SFTPError(f"Failed to list SFTP directory {ftp_dir}.\nError: {err}") from err
 
 
 def remote_stat(sftp_address: str, cred: dict) -> dict | None:
@@ -2105,7 +2265,7 @@ def remote_stat(sftp_address: str, cred: dict) -> dict | None:
     except SFTPConnectionError:
         raise  # keep the type: a caller tells unreachable from missing by it
     except Exception as err:
-        raise Exception(f"Failed to stat SFTP file {sftp_address}.\nError: {err}") from err
+        raise SFTPError(f"Failed to stat SFTP file {sftp_address}.\nError: {err}") from err
 
 
 def list_dir_stat(ftp_dir: str, cred: dict) -> dict[str, dict]:
@@ -2152,7 +2312,7 @@ def list_dir_stat(ftp_dir: str, cred: dict) -> dict[str, dict]:
     except SFTPConnectionError:
         raise  # keep the type: a caller tells unreachable from missing by it
     except Exception as err:
-        raise Exception(f"Failed to stat SFTP directory {ftp_dir}.\nError: {err}") from err
+        raise SFTPError(f"Failed to stat SFTP directory {ftp_dir}.\nError: {err}") from err
 
 
 def make_remote_directory(ftp_directory: str, cred: dict) -> None:
@@ -2233,14 +2393,14 @@ def delete(sftp_address: str, cred: dict) -> bool:
             logger.info(f"SFTP file {sftp_address} successfully deleted (or already absent).")
             return True
         _raise_if_connect_error(err, cred, "deletion")
-        raise Exception(f"Failed to delete {sftp_address}:\n\t{err.strip()}")
+        raise SFTPError(f"Failed to delete {sftp_address}:\n\t{err.strip()}")
     except SFTPConnectionError:
         raise  # keep the type: a caller tells unreachable from missing by it
     except Exception as err:
-        raise Exception(f"Failed to delete SFTP file:\n\t{sftp_address}.\nError:\n\t{err}") from err
+        raise SFTPError(f"Failed to delete SFTP file:\n\t{sftp_address}.\nError:\n\t{err}") from err
 
 
-class SFTPRenameError(Exception):
+class SFTPRenameError(SFTPError):
     """A rename of :func:`rename_many` failed; the ones before it are done, the rest not sent.
 
     Attributes
@@ -2352,6 +2512,7 @@ def upload(
     overwrite: bool = True,
     resume: bool = True,
     progress: bool = True,
+    sha256: str | None = None,
 ) -> str:
     """
     Upload a local file (or directory) to the SFTP server: resumable, retried, atomic, size-verified.
@@ -2408,6 +2569,12 @@ def upload(
         Show a bar on an interactive terminal (default ``True``). Set
         ``False`` to suppress it even on a TTY (e.g. to keep a bulk loop's
         output to one summary line instead of N bars).
+    sha256 : str, optional
+        Expected lowercase hex SHA-256 of the file (case ignored). The local
+        file is checked first, before any byte leaves. When the server runs
+        commands, it then hashes the transferred copy before the publish; on
+        an SFTP-only account, a warning says the check stopped at the size.
+        Single files only.
 
     Returns
     -------
@@ -2418,7 +2585,9 @@ def upload(
     Raises
     ------
     ValueError
-        If `local_path` is a directory and `sftp_address` is empty.
+        If `local_path` is a directory and `sftp_address` is empty, if
+        ``sha256`` is given for a directory, or on a SHA-256 mismatch
+        (local, or on the server: nothing is published then).
     Exception
         If every attempt fails, or the atomic publish fails. On total
         failure the file is left in place at its temp remote path — see
@@ -2426,6 +2595,8 @@ def upload(
         the same destination resumes instead of starting over.
     """
     if os.path.isdir(local_path):
+        if sha256 is not None:
+            raise ValueError("sha256 is only meaningful for a single-file upload, not a directory.")
         return _upload_folder(
             local_path,
             cred,
@@ -2437,6 +2608,16 @@ def upload(
         )
 
     osh.checkfile(local_path, msg=f"Cannot upload missing local file: {local_path}")
+
+    # A local file that is not the one the caller meant never leaves.
+    expected = sha256.lower() if sha256 is not None else None
+    if expected is not None:
+        local_digest = osh.sha256_file(local_path)
+        if local_digest != expected:
+            raise ValueError(
+                f"sha256 mismatch for {local_path} before upload: "
+                f"expected {expected}, got {local_digest}"
+            )
 
     # No explicit destination: derive a stable, collision-resistant name from
     # the file's content hash (plus date) so re-uploading the same bytes is
@@ -2451,7 +2632,16 @@ def upload(
 
     if not overwrite:
         existing = remote_stat(sftp_address, cred)
-        if existing is not None and (auto_named or existing["size"] == os.path.getsize(local_path)):
+        in_place = existing is not None and (
+            auto_named or existing["size"] == os.path.getsize(local_path)
+        )
+        # With a digest asked for, the same size is not proof enough: the
+        # server's hash decides, and no hash (no shell) means "send it again".
+        if in_place and expected is not None and not auto_named:
+            target = strip_sftp_path(sftp_address, cred)
+            remote_digest = _remote_sha256(cred, target) if _probe_exec(cred) else None
+            in_place = remote_digest == expected
+        if in_place:
             logger.info(
                 f"'{sftp_address}' already present; skipping (pass overwrite=True to force)"
             )
@@ -2475,15 +2665,19 @@ def upload(
             retries=retries,
             resume=resume,
             progress=progress,
+            sha256=expected,
         )
         logger.info(f"Upload successful: {local_path} -> {sftp_address}")
         return sftp_address
+    except ValueError:
+        # A sha256 mismatch keeps its type, as in download().
+        raise
     except SFTPConnectionError:
         # Already says what failed and where; wrapping it again repeated the
         # same cause twice over nine lines and hid its type from the caller.
         raise
     except Exception as err:
-        raise Exception(
+        raise SFTPError(
             f"Upload failed:\n\t{local_path}\n\t->{sftp_address}.\nError:\n\t{err}"
         ) from err
 
@@ -2594,6 +2788,68 @@ def _add_regular_file(tf: tarfile.TarFile, local_path: str, arcname: str) -> Non
         tf.addfile(info, fh)
 
 
+#: Bump when the archive layout changes, so an old partial is never resumed.
+_ARCHIVE_FORMAT = "1"
+
+
+def _archive_remote_name(entries: list[tuple[str, str, str]], level: int) -> str:
+    """Name of a batch's remote archive, derived from what goes into it.
+
+    The same files (same names, sizes and mtimes) at the same gzip level give
+    the same name, so a call after a cut finds the partial ``upload`` left and
+    resumes it. Any change to the batch gives another name.
+
+    Parameters
+    ----------
+    entries : list of (str, str, str)
+        ``(local_path, sftp_address, arcname)`` triples.
+    level : int
+        Gzip level, ``0`` for a plain tar.
+
+    Returns
+    -------
+    str
+        ``"sftp-helper-bulk-<32 hex>.<tar or tar.gz>"``.
+    """
+    h = hashlib.sha256(f"{_ARCHIVE_FORMAT}|{level}".encode())
+    # Sorted: the order of the caller's list does not change the archive's name.
+    for local_path, _addr, arcname in sorted(entries, key=lambda e: e[2]):
+        st = os.stat(local_path)
+        h.update(f"\0{arcname}\0{st.st_size}\0{st.st_mtime_ns}".encode())
+    ext = "tar.gz" if level else "tar"
+    return f"sftp-helper-bulk-{h.hexdigest()[:32]}.{ext}"
+
+
+def _write_archive(tar_path: str, entries: list[tuple[str, str, str]], level: int) -> None:
+    """Write the batch's tar, byte for byte the same from one call to the next.
+
+    ``tarfile.open(mode="w:gz")`` stamps the gzip header with the current
+    time, so two builds of the same files differ and a resumed upload would
+    join two archives. The gzip stream is opened here with ``mtime=0``.
+
+    Parameters
+    ----------
+    tar_path : str
+        Local file to write.
+    entries : list of (str, str, str)
+        ``(local_path, sftp_address, arcname)`` triples, archived in order.
+    level : int
+        Gzip level, ``0`` for a plain tar.
+    """
+    with open(tar_path, "wb") as raw:
+        # tarfile's own default for "w:gz" is compresslevel=9, the slowest;
+        # the level is always passed explicitly.
+        # Built only when it compresses: GzipFile writes its header on creation.
+        stream = (
+            gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=level, mtime=0)
+            if level
+            else contextlib.nullcontext(raw)
+        )
+        with stream as out, tarfile.open(fileobj=out, mode="w") as tf:
+            for local_path, _addr, arcname in entries:
+                _add_regular_file(tf, local_path, arcname)
+
+
 def _upload_many_archive(
     files: list[tuple[str, str]], cred: dict, *, progress: bool = True
 ) -> dict[str, str]:
@@ -2658,21 +2914,19 @@ def _upload_many_archive(
     total = sum(os.path.getsize(path) for path in paths)
     level = _archive_gzip_level(cred, paths)
     ext = "tar.gz" if level else "tar"
+    # A name drawn from the batch, not at random: after a cut, the next call
+    # with the same files finds the partial and continues it.
+    remote_tar = f"{dest_root}/{_archive_remote_name(entries, level)}"
 
     with osh.temporary_filename(suffix=f".{ext}", prefix="sftp-helper-bulk") as tar_path:
-        # tarfile's own default for "w:gz" is compresslevel=9, the slowest;
-        # the level is always passed explicitly.
-        mode, options = ("w:gz", {"compresslevel": level}) if level else ("w", {})
-        with tarfile.open(tar_path, mode, **options) as tf:
-            for local_path, _addr, arcname in entries:
-                _add_regular_file(tf, local_path, arcname)
-
-        with remote_tempfile(cred, ext=ext) as (remote_tar, _url):
+        _write_archive(tar_path, entries, level)
+        # Any failure from here on keeps the remote archive (or its partial)
+        # for the next call; only a finished extraction removes it.
+        try:
             upload(tar_path, cred, remote_tar, progress=progress)
 
             # -C extracts straight into target_dir and tar creates missing
-            # subdirectories itself. An existing file is replaced. The remote
-            # archive is removed by remote_tempfile on exit, success or not.
+            # subdirectories itself. An existing file is replaced.
             target_dir = dest_root or "/"
             # shlex.quote (POSIX shell quoting), not a hand-rolled f'"..."':
             # this command runs through the target's shell, where a bare
@@ -2681,14 +2935,18 @@ def _upload_many_archive(
             cmd = f"tar {flag} {shlex.quote(remote_tar)} -C {shlex.quote(target_dir)}"
             res = _run_ssh_exec(cred, cmd)
             if res["code"] != 0:
-                raise Exception(
+                raise SFTPError(
                     f"Remote tar extraction failed (exit {res['code']}): "
                     f"{res['err'].strip() or res['out'].strip()}"
                 )
-            logger.info(
-                f"Bulk archive upload: {len(entries)} file(s), {total} bytes, "
-                f"gzip level {level}, via {os.path.basename(remote_tar)}"
-            )
+        except Exception:
+            logger.warning(f"Bulk upload stopped; {remote_tar} is kept for the next call to resume")
+            raise
+        delete(remote_tar, cred)
+        logger.info(
+            f"Bulk archive upload: {len(entries)} file(s), {total} bytes, "
+            f"gzip level {level}, via {os.path.basename(remote_tar)}"
+        )
 
     return {local_path: sftp_address for local_path, sftp_address, _arc in entries}
 
@@ -2865,7 +3123,7 @@ def download(
     # below (also a round trip) so this optimization still holds even when
     # `sftp_address` happens to be a directory.
     if not overwrite and osh.file_exists(local_path):
-        if sha256 is None or _sha256_file(local_path) == sha256.lower():
+        if sha256 is None or osh.sha256_file(local_path) == sha256.lower():
             logger.info(f"'{local_path}' already present; skipping (pass overwrite=True to force)")
             return local_path
         logger.warning(f"'{local_path}' exists but sha256 mismatch; re-downloading")
@@ -2915,7 +3173,7 @@ def download(
     except SFTPConnectionError:
         raise  # one level of message, and the type the caller can catch
     except Exception as err:
-        raise Exception(
+        raise SFTPError(
             f"Download failed:\n\t{sftp_address}\n\t->{local_path}.\nError:\n\t{err}"
         ) from err
 
@@ -3039,7 +3297,7 @@ def _unpack_wanted(tar_path: str, wanted: dict[str, list[str]]) -> None:
             seen.add(member.name)
     missing = sorted(set(wanted) - seen)
     if missing:
-        raise Exception(f"Bulk archive is missing {len(missing)} file(s), first: /{missing[0]}")
+        raise SFTPError(f"Bulk archive is missing {len(missing)} file(s), first: /{missing[0]}")
 
 
 def _download_many_archive(
@@ -3100,7 +3358,7 @@ def _download_many_archive(
                 remote_tar += ".gz"
             res = _run_ssh_exec(cred, cmd)
             if res["code"] != 0:
-                raise Exception(
+                raise SFTPError(
                     f"Remote archive staging/tar failed (exit {res['code']}): "
                     f"{res['err'].strip() or res['out'].strip()}"
                 )
@@ -3308,7 +3566,7 @@ def _remote_scratch_dir(cred: dict) -> Iterator[str]:
     path = f"{cred['sftp_destination_path'].rstrip('/')}/{secrets.token_hex(16)}.tmp"
     res = _run_ssh_exec(cred, f"mkdir -p {shlex.quote(path)}")
     if res["code"] != 0:
-        raise Exception(f"Failed to create remote scratch directory {path}: {res['err'].strip()}")
+        raise SFTPError(f"Failed to create remote scratch directory {path}: {res['err'].strip()}")
     try:
         yield path
     finally:

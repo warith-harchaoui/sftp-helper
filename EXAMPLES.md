@@ -119,16 +119,30 @@ sftph.download("/inbox/report.pdf", cred, "local_copy.pdf")
 sftph.delete("/inbox/report.pdf", cred)
 ```
 
-Both directions are resumable, retried with exponential backoff, and atomic:
-an upload lands in a temp remote path and is renamed onto its destination
-only once its size matches, while a download lands in a `<local_path>.part`
-sidecar and is `os.replace`-d only once verified. A caller never observes a
-half-written file. Pass `sha256=` to `download` to content-verify on top of
-the size check:
+Both directions resume after a cut, retry with exponential backoff and stay
+atomic. An upload lands in a temp remote path, renamed onto its destination
+once its size matches. A download lands in a `<local_path>.part` sidecar,
+moved into place by `os.replace` once verified. Until that last step, the
+destination holds the old file or nothing. Pass `sha256=` to check the
+content on top of the size:
 
 ```python
 sftph.download("/inbox/report.pdf", cred, "report.pdf", sha256="e3b0c442...")
+sftph.upload("report.pdf", cred, "/inbox/report.pdf", sha256="e3b0c442...")
 ```
+
+A download hashes its `.part` file before renaming it. An upload hashes the
+local file first, so a file with another digest stops before its first byte
+leaves the machine. The server then hashes the transferred copy with
+`sha256sum` or `shasum -a 256`, before the copy takes its final name. An
+SFTP-only account runs no command. There, the check stops at the size and the
+library logs a warning.
+
+An interrupted download keeps the remote file's size and mtime in
+`<local_path>.part.meta`. If the file changed on the server in between, the
+next call drops the old `.part` instead of appending new bytes to old ones.
+`ls -l` dates a recent file to the minute, which is why `sha256=` remains
+the only proof of content.
 
 `overwrite=False` turns a repeat call into an incremental sync (skip what is
 already there with a matching size), `resume=False` discards a stale partial
@@ -370,10 +384,10 @@ $ sftp-helper normalize-path --path "uploads/reports///"
 already present with a matching size), `--no-resume` (discard a stale
 partial instead of continuing it) and `--no-progress`.
 
-Exit codes carry the answer where there is one to carry: `exists` and
-`dir-exists` print `true` and exit 0, or print `false` and exit 1;
-`remote-stat` prints JSON, or `null` and exits 1 when the path is absent. So
-a shell `if` needs no output parsing:
+Exit codes hold the answer when the command has one. `exists` and
+`dir-exists` print `true` with exit 0, or `false` with exit 1. When the check
+itself failed (refused login, unreachable host), they exit 2, so "absent" and
+"could not ask" no longer share exit 1. A shell `if` needs no output parsing:
 
 ```bash
 if sftp-helper exists --config settings.yaml --remote /inbox/local.txt; then
@@ -381,9 +395,30 @@ if sftp-helper exists --config settings.yaml --remote /inbox/local.txt; then
 fi
 ```
 
-`show-credentials` prints the resolved config as JSON with `sftp_passwd`
-replaced by `***`. `-h` / `--help` works on the group and on every
-subcommand; `-V` / `--version` prints the installed version.
+JSON output follows the suite's envelope,
+`{"ok": true, "data": ..., "error": null}`. `remote-stat`, `tempfile` and
+`show-credentials` print it with no option. `remote-stat` of an absent
+path prints `"data": null` and exits 1. The other commands print their
+plain line, or the envelope when given `--json`:
+
+```console
+$ sftp-helper exists --config settings.yaml --remote /inbox/local.txt --json
+{
+  "ok": true,
+  "data": true,
+  "error": null
+}
+```
+
+A failure under `--json` prints
+`{"ok": false, "data": null, "error":
+{"type": ..., "message": ...}}` on
+stdout. Without `--json`, it prints one `Error: ...` line on stderr
+instead of a traceback.
+
+`show-credentials` prints the resolved config with `sftp_passwd` replaced by
+`***`. `-h` / `--help` works on the group and on each subcommand; `-V` /
+`--version` prints what is installed.
 
 ## Troubleshooting
 

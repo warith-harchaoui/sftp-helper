@@ -198,3 +198,6 @@ data/
 
 # unllm review sessions (local working state)
 .unllm/
+
+# unllm: local settings (absolute paths)
+unllm.yaml

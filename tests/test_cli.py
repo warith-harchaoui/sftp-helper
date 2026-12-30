@@ -28,6 +28,7 @@ Warith Harchaoui, Ph.D. — https://linkedin.com/in/warith-harchaoui/
 from __future__ import annotations
 
 import contextlib
+import json
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -294,8 +295,8 @@ def test_cli_list_prints_entries_and_forwards_recursive_flag(cli_driver: CLIDriv
 def test_cli_remote_stat_prints_json_or_null_with_matching_exit_code(
     cli_driver: CLIDriver, monkeypatch
 ):
-    """Found -> JSON ``{size, mtime}`` + exit 0; missing -> "null" + exit 1
-    (matching ``exists``/``dir-exists``'s convention)."""
+    """Found -> envelope with ``{size, mtime}`` + exit 0; missing -> envelope
+    with ``data: null`` + exit 1 (matching ``exists``/``dir-exists``'s convention)."""
     mtime = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
     monkeypatch.setattr(
         cli_driver.module, "remote_stat", lambda *_a, **_k: {"size": 42, "mtime": mtime}
@@ -307,7 +308,8 @@ def test_cli_remote_stat_prints_json_or_null_with_matching_exit_code(
 
     monkeypatch.setattr(cli_driver.module, "remote_stat", lambda *_a, **_k: None)
     code, out = cli_driver.run(["remote-stat", "--remote", "/var/www/uploads/missing.txt"])
-    assert (code, out.strip()) == (1, "null")
+    assert code == 1
+    assert json.loads(out) == {"ok": True, "data": None, "error": None}
 
 
 def test_cli_mkdir_creates_and_prints_remote_path(cli_driver: CLIDriver, monkeypatch):

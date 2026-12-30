@@ -124,17 +124,32 @@ sftph.download("/inbox/report.pdf", cred, "local_copy.pdf")
 sftph.delete("/inbox/report.pdf", cred)
 ```
 
-Les deux sens sont reprenables, réessayés avec un recul exponentiel puis
-atomiques : un envoi atterrit dans un chemin distant temporaire, renommé sur
-sa destination seulement une fois la taille conforme, tandis qu'un
-téléchargement atterrit dans un fichier d'appoint `<local_path>.part`, posé
-par `os.replace` seulement une fois vérifié. Un appelant ne voit donc jamais
-de fichier à moitié écrit. Passez `sha256=` à `download` pour vérifier aussi
-le contenu, en plus de la taille :
+Les deux sens reprennent après une coupure, réessaient avec un recul
+exponentiel et restent atomiques. Un envoi atterrit dans un chemin distant
+temporaire, qui prend le nom de sa destination une fois la taille conforme.
+Un téléchargement atterrit dans un fichier d'appoint `<local_path>.part`,
+mis en place par `os.replace` une fois vérifié. Jusqu'à cette dernière
+étape, la destination garde l'ancien fichier ou reste vide. Passez `sha256=`
+pour vérifier le contenu en plus de la taille :
 
 ```python
 sftph.download("/inbox/report.pdf", cred, "report.pdf", sha256="e3b0c442...")
+sftph.upload("report.pdf", cred, "/inbox/report.pdf", sha256="e3b0c442...")
 ```
+
+Un téléchargement calcule l'empreinte de son `.part` avant de le renommer.
+Pour un envoi, la bibliothèque calcule d'abord celle du fichier local : un
+fichier d'une autre empreinte s'arrête avant son premier octet. Le serveur
+calcule ensuite celle de la copie reçue, avec `sha256sum` ou
+`shasum -a 256`, avant que la copie prenne son nom définitif. Un compte
+limité à SFTP n'exécute aucune commande. Là, la vérification s'arrête à la
+taille et la bibliothèque écrit un avertissement.
+
+Un téléchargement interrompu garde la taille et la date du fichier distant
+dans `<local_path>.part.meta`. Si le fichier a changé sur le serveur entre
+deux appels, l'appel suivant jette l'ancien `.part` au lieu de coller de
+nouveaux octets derrière les anciens. `ls -l` date un fichier récent à la
+minute près. La preuve du contenu reste donc `sha256=`.
 
 `overwrite=False` transforme un second appel en synchronisation incrémentale
 (on saute ce qui est déjà là avec la même taille), `resume=False` abandonne
@@ -382,10 +397,13 @@ $ sftp-helper normalize-path --path "uploads/reports///"
 destinations déjà présentes avec la même taille), `--no-resume` (abandonner
 un transfert partiel périmé au lieu de le continuer) et `--no-progress`.
 
-Les codes de sortie portent la réponse quand il y en a une à porter :
-`exists` puis `dir-exists` affichent `true` et sortent en 0 ; sinon ils
-affichent `false` et sortent en 1. `remote-stat` affiche du JSON ; sinon
-`null` puis une sortie en 1 quand le chemin est absent. Un `if` de shell n'a donc rien à analyser :
+Les codes de sortie contiennent la réponse quand la commande en a une.
+`exists` et `dir-exists` écrivent `true` avec la sortie 0, ou `false` avec
+la sortie 1. Quand la vérification elle-même a échoué (connexion refusée,
+hôte injoignable), ils sortent en 2. « Absent » et
+« impossible de
+demander » ne partagent donc plus le code 1, si bien qu'un
+`if` de shell n'a rien à analyser :
 
 ```bash
 if sftp-helper exists --config settings.yaml --remote /inbox/local.txt; then
@@ -393,9 +411,31 @@ if sftp-helper exists --config settings.yaml --remote /inbox/local.txt; then
 fi
 ```
 
-`show-credentials` affiche la configuration résolue en JSON, `sftp_passwd`
-remplacé par `***`. `-h` / `--help` fonctionne sur le groupe comme sur chaque
-sous-commande ; `-V` / `--version` affiche la version installée.
+Les sorties JSON suivent l'enveloppe de la suite,
+`{"ok": true, "data": ..., "error": null}`. `remote-stat`, `tempfile` et
+`show-credentials` l'affichent sans option. Pour un chemin absent,
+`remote-stat` écrit `"data": null` et sort en 1. Les autres commandes
+affichent leur ligne simple, ou l'enveloppe quand on leur passe `--json`
+:
+
+```console
+$ sftp-helper exists --config settings.yaml --remote /inbox/local.txt --json
+{
+  "ok": true,
+  "data": true,
+  "error": null
+}
+```
+
+Sous `--json`, un échec affiche
+`{"ok": false, "data": null, "error":
+{"type": ..., "message": ...}}` sur la
+sortie standard. Sans `--json`, il affiche une seule ligne `Error: ...` sur
+la sortie d'erreur au lieu d'une pile d'appels.
+
+`show-credentials` affiche la configuration résolue, `sftp_passwd` remplacé
+par `***`. `-h` / `--help` fonctionne sur le groupe comme sur chaque
+sous-commande ; `-V` / `--version` affiche le numéro installé.
 
 ## Dépannage
 

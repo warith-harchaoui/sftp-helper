@@ -17,6 +17,7 @@ import json
 import os
 import shlex
 import tarfile
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -844,6 +845,111 @@ def test_probe_exec_true_when_marker_echoed_false_otherwise(sftp, cred, monkeypa
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# upload(sha256=...): the local file, then the remote copy, against a digest
+# ---------------------------------------------------------------------------
+
+_HI_SHA256 = "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4"  # b"hi"
+
+
+def _upload_hi(sftp, cred, tmp_path, monkeypatch, *, exec_out: str | None, sha256: str):
+    """Upload b"hi" with ``sha256``; ``exec_out`` is what ``sha256sum`` prints,
+    ``None`` for a server that refuses shell commands."""
+    local = tmp_path / "hi.txt"
+    local.write_bytes(b"hi")
+    stats = iter([None, {"size": 2, "mtime": None}, {"size": 2, "mtime": None}])
+    monkeypatch.setattr(sftph_main, "remote_stat", lambda _p, _c: next(stats))
+    monkeypatch.setattr(sftph_main, "_probe_exec", lambda _c: exec_out is not None)
+    commands: list[str] = []
+
+    def fake_exec(_cred, command):
+        commands.append(command)
+        return {"code": 0, "out": exec_out or "", "err": ""}
+
+    monkeypatch.setattr(sftph_main, "_run_ssh_exec", fake_exec)
+    result = sftph.upload(str(local), cred, "/inbox/hi.txt", sha256=sha256)
+    return result, commands
+
+
+def _published(sftp) -> bool:
+    """Whether a ``rename`` onto the destination was sent."""
+    return any("rename " in (c.batch or "") for c in sftp.calls)
+
+
+def test_upload_sha256_refuses_a_local_file_that_does_not_match(sftp, cred, tmp_path):
+    local = tmp_path / "hi.txt"
+    local.write_bytes(b"hi")
+    with pytest.raises(ValueError, match="sha256 mismatch"):
+        sftph.upload(str(local), cred, "/inbox/hi.txt", sha256="0" * 64)
+    assert sftp.calls == []  # refused before any byte left
+
+
+def test_upload_sha256_checks_the_remote_copy_before_publishing(sftp, cred, tmp_path, monkeypatch):
+    out = f"{_HI_SHA256}  /inbox/hi.txt.sftp-helper-upload\n"
+    result, commands = _upload_hi(
+        sftp, cred, tmp_path, monkeypatch, exec_out=out, sha256=_HI_SHA256.upper()
+    )
+    assert result == "/inbox/hi.txt"
+    assert any("sha256sum" in c and ".sftp-helper-upload" in c for c in commands)
+    assert _published(sftp)
+
+
+def test_upload_sha256_mismatch_on_the_server_never_publishes(sftp, cred, tmp_path, monkeypatch):
+    out = f"{'f' * 64}  /inbox/hi.txt.sftp-helper-upload\n"
+    with pytest.raises(ValueError, match="sha256 mismatch"):
+        _upload_hi(sftp, cred, tmp_path, monkeypatch, exec_out=out, sha256=_HI_SHA256)
+    assert not _published(sftp)
+    assert any('-rm "/inbox/hi.txt.sftp-helper-upload"' in (c.batch or "") for c in sftp.calls)
+
+
+def test_upload_sha256_without_shell_access_checks_the_size_and_says_so(
+    sftp, cred, tmp_path, monkeypatch, caplog
+):
+    with caplog.at_level("WARNING", logger="sftp_helper.main"):
+        result, commands = _upload_hi(
+            sftp, cred, tmp_path, monkeypatch, exec_out=None, sha256=_HI_SHA256
+        )
+    assert result == "/inbox/hi.txt"
+    assert commands == []
+    assert _published(sftp)
+    assert "size only" in caplog.text
+
+
+@pytest.mark.parametrize(("exec_out", "skipped"), [(_HI_SHA256, True), ("f" * 64, False)])
+def test_upload_overwrite_false_with_sha256_asks_the_server(
+    sftp, cred, tmp_path, monkeypatch, exec_out, skipped
+):
+    """Same size is not enough once a digest is given: the server's hash decides."""
+    local = tmp_path / "hi.txt"
+    local.write_bytes(b"hi")
+    monkeypatch.setattr(sftph_main, "remote_stat", lambda _p, _c: {"size": 2, "mtime": None})
+    monkeypatch.setattr(sftph_main, "_probe_exec", lambda _c: True)
+    monkeypatch.setattr(
+        sftph_main, "_run_ssh_exec", lambda _c, _cmd: {"code": 0, "out": exec_out, "err": ""}
+    )
+    sent = []
+    monkeypatch.setattr(sftph_main, "_upload_resumable", lambda *a, **k: sent.append(a))
+    monkeypatch.setattr(sftph_main, "make_remote_directory", lambda *_a: None)
+    sftph.upload(str(local), cred, "/inbox/hi.txt", overwrite=False, sha256=_HI_SHA256)
+    assert (sent == []) is skipped
+
+
+@pytest.mark.parametrize(
+    ("out", "expected"),
+    [
+        (f"{_HI_SHA256}  /a\n", _HI_SHA256),
+        (f"{_HI_SHA256.upper()} */a\n", _HI_SHA256),
+        ("sha256sum: not found\n", None),
+        ("", None),
+    ],
+)
+def test_remote_sha256_reads_the_first_digest(cred, monkeypatch, out, expected) -> None:
+    monkeypatch.setattr(
+        sftph_main, "_run_ssh_exec", lambda _c, _cmd: {"code": 0, "out": out, "err": ""}
+    )
+    assert sftph_main._remote_sha256(cred, "/a") == expected
+
+
 def test_upload_many_dispatch(cred, monkeypatch):
     """Which path upload_many takes, across exec support, an explicit archive
     override, an archive failure, and overwrite=False."""
@@ -991,6 +1097,59 @@ def test_upload_many_archive_packs_uploads_and_extracts(
     assert deleted == [uploaded["remote"]]
 
 
+def _archive_run(cred, tmp_path, monkeypatch, *, exec_code: int = 0, seen: dict | None = None):
+    """Run ``_upload_many_archive`` on one file; return what reached the server."""
+    a = tmp_path / "a.txt"
+    if not a.exists():
+        a.write_text("A")
+    monkeypatch.setattr(sftph_main, "_COMPRESSION", False)
+    monkeypatch.setattr(sftph_main, "gzip_level", lambda *_a, **_k: 6)
+    seen = {"deleted": []} if seen is None else seen
+    seen["deleted"] = []
+
+    def fake_upload(local_path, _cred, sftp_address, **_k):
+        seen["remote"] = sftp_address
+        with open(local_path, "rb") as fh:
+            seen["bytes"] = fh.read()
+        return sftp_address
+
+    monkeypatch.setattr(sftph_main, "upload", fake_upload)
+    monkeypatch.setattr(
+        sftph_main,
+        "_run_ssh_exec",
+        lambda _c, _cmd: {"code": exec_code, "out": "", "err": "tar: boom" if exec_code else ""},
+    )
+    monkeypatch.setattr(sftph_main, "delete", lambda addr, _c: seen["deleted"].append(addr))
+    sftph_main._upload_many_archive([(str(a), "/var/www/uploads/a.txt")], cred)
+    return seen
+
+
+def test_upload_many_archive_name_and_bytes_repeat_for_the_same_files(cred, tmp_path, monkeypatch):
+    """Same files, same archive: a later call resumes the earlier partial."""
+    first = _archive_run(cred, tmp_path, monkeypatch)
+    second = _archive_run(cred, tmp_path, monkeypatch)
+    assert first["remote"] == second["remote"]
+    assert first["bytes"] == second["bytes"]  # gzip header carries no clock
+    assert "sftp-helper-bulk-" in first["remote"]
+
+
+def test_upload_many_archive_name_changes_with_the_content(cred, tmp_path, monkeypatch):
+    first = _archive_run(cred, tmp_path, monkeypatch)
+    (tmp_path / "a.txt").write_text("A, edited")
+    second = _archive_run(cred, tmp_path, monkeypatch)
+    assert first["remote"] != second["remote"]
+
+
+def test_upload_many_archive_keeps_the_archive_when_extraction_fails(cred, tmp_path, monkeypatch):
+    """A failed ``tar -x`` leaves the uploaded archive for the next call."""
+    failed: dict = {}
+    with pytest.raises(sftph.SFTPError, match="tar extraction failed"):
+        _archive_run(cred, tmp_path, monkeypatch, exec_code=2, seen=failed)
+    assert failed["deleted"] == []
+    seen_ok = _archive_run(cred, tmp_path, monkeypatch)
+    assert seen_ok["deleted"] == [seen_ok["remote"]]
+
+
 def test_upload_many_archive_rejects_file_outside_destination_root(cred, tmp_path, monkeypatch):
     a = tmp_path / "a.txt"
     a.write_text("A")
@@ -1003,9 +1162,7 @@ def test_upload_many_archive_rejects_file_outside_destination_root(cred, tmp_pat
         sftph_main._upload_many_archive([(str(a), "/var/www/uploads")], cred)
 
 
-def test_upload_many_archive_cleans_up_remote_tar_on_extraction_failure(
-    cred, tmp_path, monkeypatch
-):
+def test_upload_many_archive_keeps_remote_tar_on_extraction_failure(cred, tmp_path, monkeypatch):
     a = tmp_path / "a.txt"
     a.write_text("A")
     monkeypatch.setattr(sftph_main, "upload", lambda *a, **k: None)
@@ -1016,11 +1173,9 @@ def test_upload_many_archive_cleans_up_remote_tar_on_extraction_failure(
     monkeypatch.setattr(sftph_main, "delete", lambda addr, _cred: deleted.append(addr))
     with pytest.raises(Exception, match="Remote tar extraction failed"):
         sftph_main._upload_many_archive([(str(a), "/var/www/uploads/a.txt")], cred)
-    # remote_tempfile's own except-path cleanup deletes the reserved remote
-    # tarball when the extraction command raises out of the with-block.
-    assert len(deleted) == 1
-    assert deleted[0].startswith("/var/www/uploads/")
-    assert deleted[0].endswith(".tar")
+    # The archive stays on the server: its name repeats for the same files,
+    # so the next call resumes or re-extracts it instead of sending it again.
+    assert deleted == []
 
 
 # ---------------------------------------------------------------------------
@@ -1147,6 +1302,90 @@ def test_download_resumable_resume_false_discards_stale_part_first(
     )
     assert str(part) in removed
     assert local.exists()
+
+
+def _remove_spy(monkeypatch) -> list[str]:
+    """Record every path ``os.remove`` deletes, still deleting it."""
+    original_remove = os.remove
+    removed: list[str] = []
+
+    def spy_remove(path):
+        removed.append(str(path))
+        original_remove(path)
+
+    monkeypatch.setattr(os, "remove", spy_remove)
+    return removed
+
+
+_STAMPED = {"size": 0, "mtime": datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc)}
+
+
+def test_download_resumable_drops_a_part_of_another_remote_version(
+    sftp, cred, tmp_path, monkeypatch
+):
+    """A ``.part`` stamped with another size or mtime belongs to an older file:
+    resuming it would join two versions, so it is dropped before ``reget``."""
+    local = tmp_path / "out.txt"
+    part = tmp_path / "out.txt.part"
+    part.write_text("bytes of the old version")
+    (tmp_path / "out.txt.part.meta").write_text("999 2025-01-01T00:00:00+00:00")
+    monkeypatch.setattr(sftph_main, "remote_stat", lambda _path, _cred: dict(_STAMPED))
+    removed = _remove_spy(monkeypatch)
+    sftph_main._download_resumable(
+        cred, "/folder/out.txt", str(local), desc="out.txt", retries=0, sha256=None
+    )
+    assert str(part) in removed
+    assert local.exists()
+
+
+def test_download_resumable_keeps_a_part_of_the_same_remote_version(
+    sftp, cred, tmp_path, monkeypatch
+):
+    """Same size and mtime as recorded: the sidecar is continued, not dropped."""
+    local = tmp_path / "out.txt"
+    part = tmp_path / "out.txt.part"
+    part.write_text("")
+    stamp = f"{_STAMPED['size']} {_STAMPED['mtime'].isoformat()}"
+    (tmp_path / "out.txt.part.meta").write_text(stamp)
+    monkeypatch.setattr(sftph_main, "remote_stat", lambda _path, _cred: dict(_STAMPED))
+    removed = _remove_spy(monkeypatch)
+    sftph_main._download_resumable(
+        cred, "/folder/out.txt", str(local), desc="out.txt", retries=0, sha256=None
+    )
+    assert str(part) not in removed
+
+
+def test_download_resumable_drops_a_part_with_no_record(sftp, cred, tmp_path, monkeypatch):
+    """A ``.part`` with no ``.meta`` says nothing of the version it came from."""
+    local = tmp_path / "out.txt"
+    part = tmp_path / "out.txt.part"
+    part.write_text("unknown origin")
+    monkeypatch.setattr(sftph_main, "remote_stat", lambda _path, _cred: dict(_STAMPED))
+    removed = _remove_spy(monkeypatch)
+    sftph_main._download_resumable(
+        cred, "/folder/out.txt", str(local), desc="out.txt", retries=0, sha256=None
+    )
+    assert str(part) in removed
+
+
+def test_download_resumable_writes_then_removes_its_record(sftp, cred, tmp_path, monkeypatch):
+    """The stamp is on disk while bytes arrive, gone once the file is published."""
+    local = tmp_path / "out.txt"
+    meta = tmp_path / "out.txt.part.meta"
+    monkeypatch.setattr(sftph_main, "remote_stat", lambda _path, _cred: dict(_STAMPED))
+    seen = {}
+    real = sftph_main._run_sftp_with_progress
+
+    def spy(cred_, commands, **kwargs):
+        seen["meta"] = meta.read_text() if meta.exists() else None
+        return real(cred_, commands, **kwargs)
+
+    monkeypatch.setattr(sftph_main, "_run_sftp_with_progress", spy)
+    sftph_main._download_resumable(
+        cred, "/folder/out.txt", str(local), desc="out.txt", retries=0, sha256=None
+    )
+    assert seen["meta"] == f"0 {_STAMPED['mtime'].isoformat()}"
+    assert not meta.exists()
 
 
 def test_download_progress_false_forwarded_to_run_sftp_with_progress(

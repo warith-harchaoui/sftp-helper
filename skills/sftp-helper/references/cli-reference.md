@@ -85,24 +85,30 @@ sftp-helper normalize-path --path //foo/bar/
 sftp-helper strip-path     --config PATH --address sftp://host/foo/bar
 ```
 
-`tempfile` mints a collision-free remote path for pipeline intermediates and
-prints `{"sftp_address": ..., "url": ...}`, the URL built from `sftp_https`;
-it uploads nothing.
-`normalize-path` collapses double and trailing slashes. `strip-path` turns an
-`sftp://host/...` address into the server-relative path. Use them instead of
-string surgery.
+`tempfile` mints a collision-free remote path for pipeline intermediates. It
+prints the envelope with `{"sftp_address": ..., "url": ...}` in `data`, the
+URL built from `sftp_https`. It sends no file. `normalize-path` collapses
+double and trailing slashes. `strip-path` turns an `sftp://host/...` address
+into the server-relative path. Use them instead of string surgery.
 
 ## Output contract
 
+- JSON output is the suite's envelope,
+  `{"ok": true, "data": ...,
+  "error": null}`. `remote-stat`, `tempfile` and
+  `show-credentials` print it with no option. The other commands print their
+  plain line, or the envelope when given `--json`. Under `--json`, a failure
+  prints `{"ok": false, "data": null,
+  "error": {"type", "message"}}` on
+  stdout.
 - `upload` prints the remote address written; `download` prints the local
   path written.
-- `exists` / `dir-exists` print `true` and exit `0`, or print `false` and exit
-  `1`, so they work in a shell `if`. A genuine failure (auth, unreachable
-  host) prints one `Error: ...` line and exits `1` too: read the output, not
-  only the exit code.
-- `list` prints one entry per line; `remote-stat` prints
-  `{"size": ..., "mtime": ...}` as JSON, or `null` with exit `1` when the path
-  is absent.
+- `exists` / `dir-exists` print `true` and exit `0`, or `false` with exit `1`,
+  so they work in a shell `if`. They exit `2` when the check itself failed
+  (auth, unreachable host), after one `Error: ...` line on stderr.
+- `list` prints one entry per line. `remote-stat` prints the envelope with
+  `{"size": ..., "mtime": ...}` in `data`, or `"data": null` with exit `1`
+  when the path is absent.
 - `delete` prints nothing and succeeds on an absent file; `mkdir` prints the
   directory it made.
 - Failures exit non-zero. A failed download keeps its `.part` file and a

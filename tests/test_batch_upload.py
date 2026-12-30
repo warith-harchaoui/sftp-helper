@@ -11,8 +11,8 @@ import shlex
 import pytest
 
 import sftp_helper as sftph
-from sftp_helper import main as sftph_main
 from sftp_helper import batch_upload
+from sftp_helper import main as sftph_main
 from sftp_helper.batch_upload import _levels
 
 # The site root on the simulated server, and every directory above it.

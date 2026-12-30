@@ -53,10 +53,13 @@ Rien ici n'est promis sans preuve à l'appui : ces chiffres viennent directement
   - **Destination.** Donnez une adresse `sftp://host/path` explicite. Omettez-la (fichier seul) pour obtenir un nom **haché sur le contenu** sous `sftp_destination_path` — des octets identiques se dédupliquent vers le même chemin.
   - **Un répertoire voyage en un seul flux.** Dès que le serveur accepte l'exécution, `upload_many` empaquette les fichiers en une archive tar unique qu'il expédie (un `put` plus une extraction `tar` distante), au lieu d'un aller-retour par fichier. Un serveur qui n'exécute aucune commande (Gandi Simple Hosting, un compte en `ForceCommand internal-sftp`) reçoit les fichiers sur une seule connexion partagée. Ils partent par lots de 50 fichiers ou 32 Mio au plus, chaque lot en deux appels `sftp`, plus un listage par répertoire. Un fichier isolé ne passe pas par l'archive.
   - **Options.** `overwrite=False` ignore les destinations déjà présentes avec la même taille (synchronisation incrémentale), `resume=False` abandonne un transfert partiel périmé au lieu de le continuer, `progress=False` masque la barre de progression.
+  - **Vérification du contenu.** Avec `sha256=`, la bibliothèque calcule l'empreinte du fichier local avant l'envoi. Quand le serveur exécute des commandes, il calcule ensuite celle de la copie reçue (`sha256sum` ou `shasum -a 256`) avant qu'elle prenne son nom définitif. Sur un compte limité à SFTP, la vérification s'arrête à la taille, avec un avertissement.
+  - **Les lots reprennent aussi.** L'archive d'`upload_many` tire son nom des fichiers qu'elle contient. Après une coupure, l'appel suivant avec les mêmes fichiers continue l'archive partielle au lieu de la renvoyer.
 - **Download** d'un fichier **ou d'un répertoire** distant vers le disque (par
-  défaut le nom de base distant pour un fichier seul), accéléré par archive de
-  la même façon via `download_many`, avec les mêmes options `overwrite`/
-  `resume`/`progress`.
+  défaut le nom de base distant pour un fichier seul), accéléré par archive
+  comme l'envoi via `download_many`, avec les mêmes options `overwrite`/
+  `resume`/`progress` plus `sha256=`. Un `.part` laissé par une version
+  antérieure du fichier distant est jeté, pas continué.
 - **Delete** d'un fichier distant, **idempotent** : supprimer un fichier absent
   réussit.
 - **Vérifications d'existence** pour un **fichier** distant (`remote_file_exists`)
@@ -338,7 +341,7 @@ import sftp_helper as sftph
 sftp-helper upload      --config settings.yaml --input local.txt --remote /uploads/local.txt
 sftp-helper upload      --config settings.yaml --input ./local_dir --remote /uploads/dir
 sftp-helper download    --config settings.yaml --remote /uploads/local.txt --output out.txt
-sftp-helper exists      --config settings.yaml --remote /uploads/local.txt
+sftp-helper exists      --config settings.yaml --remote /uploads/local.txt --json   # {"ok", "data", "error"}
 sftp-helper list        --config settings.yaml --remote /uploads --recursive
 sftp-helper remote-stat --config settings.yaml --remote /uploads/local.txt
 sftp-helper mkdir       --config settings.yaml --remote /uploads/a/b/c
