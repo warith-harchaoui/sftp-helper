@@ -328,6 +328,21 @@ Avec le multiplexage, la connexion maîtresse négocie la compression une fois p
 
 Les archives d'`upload_many` ou de `download_many` suivent le même interrupteur. Sous compression SSH, l'archive tar part brute, car des octets déjà passés par gzip repasseraient par zlib sans rien gagner. Sans elle, l'archive reste brute ou passe par gzip au niveau 1 ou 6, selon le choix qui coûte le moins de temps « compresser puis envoyer » au débit mesuré sur les transferts précédents vers le même hôte.
 
+## Quand une connexion est refusée
+
+Chaque appel `ssh` ou `sftp` part avec `-v`. sftp-helper garde la trace d'OpenSSH hors de la sortie d'erreur que lisent les appelants. Quand une connexion échoue, l'erreur cite les étapes de l'authentification et nomme le cas :
+
+- le mot de passe est arrivé au serveur, qui l’a refusé : soit un mot de passe faux, soit un compte bloqué par le serveur ;
+- OpenSSH est arrivé à l'étape du mot de passe sans rien envoyer : sshpass n'a pas répondu à l'invite ;
+- le serveur n'a proposé aucune méthode que ce client sache employer ;
+- le serveur a fermé la connexion avant de demander un mot de passe.
+
+La trace vient de l'appel qui a échoué. Un hôte qui refuse les connexions ne reçoit aucun appel de plus pour expliquer le refus.
+
+```bash
+export SFTP_HELPER_SSH_TRACE=no   # ou 0, false, off ; toute autre valeur la garde
+```
+
 ## Exposition multi-surface
 
 `sftp-helper` n'est pas qu'une bibliothèque : les mêmes fonctions sont

@@ -320,6 +320,21 @@ With connection multiplexing on, the master negotiates compression once for the 
 
 The archives of `upload_many` and `download_many` follow the same switch. Under SSH compression the tar goes plain, since gzipped bytes would gain nothing from a second pass through zlib. Without it, the archive is gzipped at level 1 or 6, or left plain, whichever has the shortest "compress, then send" time at the throughput measured on earlier transfers to the same host.
 
+## When a login is refused
+
+Each `ssh` or `sftp` call runs with `-v`. sftp-helper keeps OpenSSH's trace out of the stderr that callers read. When a login fails, the error quotes its authentication steps and names the case:
+
+- the password reached the server, which refused it: either a wrong password or a lockout of the account by the server;
+- OpenSSH reached the password step but sent nothing: sshpass did not answer the prompt;
+- the server offered no method this client could use;
+- the server closed the connection before asking for a password.
+
+The trace comes from the call that failed. A host that refuses logins receives no extra call to explain the refusal.
+
+```bash
+export SFTP_HELPER_SSH_TRACE=no   # also 0, false or off; anything else keeps it on
+```
+
 ## Multi-surface exposure
 
 `sftp-helper` is not just a library: the same functions are exposed

@@ -129,6 +129,89 @@ def _compression_enabled(value: str | None) -> bool:
 
 _COMPRESSION = _compression_enabled(os.environ.get("SFTP_HELPER_COMPRESSION"))
 
+# OpenSSH's own trace (-v) on every call, kept apart from stderr. On 2026-12-30
+# Gandi refused a correct password all day to sftp-helper while FileZilla got
+# in. The same argv run by hand was accepted, then refused seconds later.
+# The bare "Permission denied" could not say whether the password had reached
+# the server. Asking again with -v after a refusal would mean one more login on
+# a host that is already refusing, so the trace is recorded on every call
+# instead: _system strips it from stderr (callers classify stderr and must see
+# what they always saw). _raise_if_connect_error quotes its authentication
+# steps when a login fails. SFTP_HELPER_SSH_TRACE=no turns it off.
+_SSH_TRACE = _compression_enabled(os.environ.get("SFTP_HELPER_SSH_TRACE"))
+
+# Lines that -v adds to stderr besides the "debug1:" ones.
+_TRACE_PREFIXES = (
+    "debug",
+    "Authenticated to ",
+    "Transferred: sent ",
+    "Bytes per second: ",
+    "The following connections are open:",
+    "  #",
+)
+
+# The trace lines worth quoting after a failed login, in the order they come.
+_AUTH_TRACE_MARKERS = (
+    "Remote protocol version",
+    "Authenticating to ",
+    "Authentications that can continue",
+    "Next authentication method",
+    "we sent a password packet",
+    "Server accepts key",
+    "Connection closed",
+    "kex_exchange_identification",
+)
+
+
+def _split_trace(stderr: str) -> tuple[str, str]:
+    """Split ``stderr`` into ``(what OpenSSH prints without -v, the -v trace)``."""
+    kept, trace = [], []
+    for line in stderr.splitlines(keepends=True):
+        (trace if line.startswith(_TRACE_PREFIXES) else kept).append(line)
+    return "".join(kept), "".join(trace)
+
+
+def _auth_diagnosis(trace: str) -> tuple[str, str]:
+    """Return ``(authentication steps quoted from trace, what they mean)``.
+
+    Both are empty when the trace holds no authentication step (trace off, or
+    a failure before the key exchange).
+    """
+    steps = [
+        line.strip()
+        for line in trace.splitlines()
+        if any(marker in line for marker in _AUTH_TRACE_MARKERS)
+    ][-12:]
+    if not steps:
+        return "", ""
+    # At -v, OpenSSH does not log the password packet itself (that is -vv). The
+    # server's answer shows it was sent: a new "can continue" list after the
+    # password step means a password went out and was refused.
+    lines = trace.splitlines()
+    at_password = [
+        i for i, line in enumerate(lines) if "Next authentication method: password" in line
+    ]
+    answered = bool(at_password) and any(
+        "Authentications that can continue" in line for line in lines[at_password[0] + 1 :]
+    )
+    if answered or "we sent a password packet" in trace:
+        meaning = (
+            "the password reached the server, which refused it. Either it is wrong, "
+            "or the server is refusing this account for now: such a lockout can "
+            "last hours, can spare another client (FileZilla) and lifts on its own."
+        )
+    elif "Next authentication method: password" in trace:
+        meaning = (
+            "OpenSSH reached the password step but sent nothing: sshpass never "
+            "answered the prompt. Check that sshpass is the one on PATH."
+        )
+    elif "Authentications that can continue" in trace:
+        meaning = "the server offered no method this client could use."
+    else:
+        meaning = "the server closed the connection before any password was asked."
+    return "\n\t".join(steps), meaning
+
+
 # Substrings that mark a *connection / authentication* failure in OpenSSH's
 # (English, never localized) stderr — as opposed to a per-file error such as
 # "No such file". These are used to tell "the server said the file is missing"
@@ -577,6 +660,8 @@ def _ssh_options(cred: dict, *, batch_mode: str) -> list[str]:
         ]
     if _COMPRESSION:
         opts += ["-o", "Compression=yes"]  # see _COMPRESSION for when it pays
+    if _SSH_TRACE:
+        opts += ["-v"]  # see _SSH_TRACE: the trace never reaches the callers' stderr
 
     # An extra known_hosts file is *added* to the defaults (kept explicit so we
     # do not accidentally drop the system store while trusting the extra one).
@@ -734,7 +819,9 @@ def _system(argv: list[str], env: dict[str, str]) -> tuple[int, str, str]:
         errors="replace",
         env={**os.environ, **env},
     )
-    return proc.returncode, proc.stdout, proc.stderr
+    # The -v trace goes aside, read only to explain a failed login (_SSH_TRACE).
+    err, _last_call.trace = _split_trace(proc.stderr)
+    return proc.returncode, proc.stdout, err
 
 
 # ---------------------------------------------------------------------------
@@ -1065,11 +1152,15 @@ def _raise_if_connect_error(err: str, cred: dict, context: str) -> None:
                 "sftp_known_hosts (or SFTP_KNOWN_HOSTS) at that file."
             )
         elif "Permission denied" in err:
-            hint = (
-                "\nHint: if the password is right, the server is probably throttling "
-                "logins after too many in a row. Wait several minutes before trying "
-                "again, and batch the work into fewer calls."
-            )
+            steps, meaning = _auth_diagnosis(getattr(_last_call, "trace", ""))
+            if steps:
+                hint = f"\nAuthentication, as OpenSSH saw it:\n\t{steps}\nHint: {meaning}"
+            else:
+                hint = (
+                    "\nHint: if the password is right, the server is probably throttling "
+                    "logins after too many in a row. Wait several minutes before trying "
+                    "again. Batch the work into fewer calls."
+                )
         raise SFTPConnectionError(
             f"{context} failed to reach {target}.\nError:\n\t{err.strip()}{hint}"
         )

@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A refused login says how far it went.** Each `ssh` or `sftp` call runs with `-v`. sftp-helper keeps the trace out of the stderr that callers read. A failed login quotes its authentication steps and names the case: the server refused the password it received, sshpass sent no password, no method matched, or the connection closed before the password step. A bare "Permission denied" could not tell a wrong password from a lockout. Its throttling hint also misled after hours without a single call. sftp-helper makes no extra call after a refusal. `SFTP_HELPER_SSH_TRACE=no` (or `0`, `false`, `off`) turns it off.
 - **`sha256=` on `upload`.** The local file is hashed first, so a file with another digest stops before its first byte leaves. When the server runs commands, it then hashes the transferred copy with `sha256sum` (GNU, BusyBox) or `shasum -a 256` (macOS, BSD) before the copy takes its final name. A mismatch raises `ValueError` and leaves the destination untouched. An SFTP-only account checks the size alone and logs a warning. With `overwrite=False`, a remote file of the right size counts as in place only when the server's digest matches.
 - **`SFTPError`, exported by `sftp_helper`.** The failures the library raises on its own now use it, in place of a bare `Exception`. `SFTPConnectionError` and `SFTPRenameError` subclass it. Since it subclasses `Exception`, an existing `except Exception` still catches it.
 

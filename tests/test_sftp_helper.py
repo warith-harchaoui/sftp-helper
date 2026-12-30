@@ -2004,3 +2004,88 @@ def test_redacted_keeps_the_sftp_keys_and_hides_the_rest():
         "other_keys_hidden": 2,
     }
     assert cred["sftp_passwd"] == "hunter2"  # the input is not mutated
+
+
+# --- OpenSSH trace (-v) kept apart from stderr, quoted on a refused login ----
+
+_TRACE_DENIED = (
+    "debug1: Authenticating to sftp.example.com:22 as 'alice'\n"
+    "debug1: Authentications that can continue: publickey,password\n"
+    "debug1: Next authentication method: password\n"
+    "debug2: we sent a password packet, wait for reply\n"
+)
+
+
+def test_the_trace_is_split_off_and_stderr_keeps_what_it_always_said() -> None:
+    stderr = (
+        "** WARNING: connection is not using a post-quantum key exchange algorithm.\n"
+        + _TRACE_DENIED
+        + 'Authenticated to sftp.example.com ([192.0.2.1]:22) using "password".\n'
+        "remote open failed: Permission denied\n"
+        "Transferred: sent 2652, received 3364 bytes, in 2.9 seconds\n"
+        "Bytes per second: sent 908.7, received 1152.6\n"
+    )
+    kept, trace = sftph_main._split_trace(stderr)
+    assert kept == (
+        "** WARNING: connection is not using a post-quantum key exchange algorithm.\n"
+        "remote open failed: Permission denied\n"
+    )
+    assert "we sent a password packet" in trace and "Bytes per second" in trace
+
+
+@pytest.mark.parametrize(
+    ("trace", "meaning"),
+    [
+        (_TRACE_DENIED, "the password reached the server"),
+        (
+            _TRACE_DENIED.replace("debug2: we sent a password packet, wait for reply\n", "")
+            + "debug1: Authentications that can continue: publickey,password\n",
+            "the password reached the server",
+        ),
+        (
+            _TRACE_DENIED.replace("debug2: we sent a password packet, wait for reply\n", ""),
+            "sent nothing",
+        ),
+        ("debug1: Authentications that can continue: publickey\n", "no method"),
+        (
+            "debug1: Remote protocol version 2.0, remote software version OpenSSH_8.4p1\n",
+            "before any password",
+        ),
+    ],
+)
+def test_the_diagnosis_names_how_far_the_login_went(trace, meaning) -> None:
+    steps, said = sftph_main._auth_diagnosis(trace)
+    assert steps and meaning in said
+
+
+def test_no_trace_means_no_diagnosis() -> None:
+    assert sftph_main._auth_diagnosis("") == ("", "")
+
+
+def test_a_refused_login_quotes_the_authentication_steps(monkeypatch) -> None:
+    cred = {"sftp_host": "sftp.example.com", "sftp_login": "alice", "sftp_port": 22}
+    monkeypatch.setattr(sftph_main._last_call, "trace", _TRACE_DENIED, raising=False)
+    with pytest.raises(sftph_main.SFTPConnectionError) as caught:
+        sftph_main._raise_if_connect_error(
+            "alice@sftp.example.com: Permission denied (publickey,password).", cred, "listing"
+        )
+    message = str(caught.value)
+    assert "we sent a password packet" in message
+    assert "the password reached the server" in message
+    assert "throttling" not in message
+
+
+def test_without_a_trace_the_refusal_keeps_the_throttling_hint(monkeypatch) -> None:
+    cred = {"sftp_host": "sftp.example.com", "sftp_login": "alice", "sftp_port": 22}
+    monkeypatch.setattr(sftph_main._last_call, "trace", "", raising=False)
+    with pytest.raises(sftph_main.SFTPConnectionError, match="throttling"):
+        sftph_main._raise_if_connect_error(
+            "alice@sftp.example.com: Permission denied (publickey,password).", cred, "listing"
+        )
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_the_trace_flag_follows_its_variable(monkeypatch, enabled) -> None:
+    monkeypatch.setattr(sftph_main, "_SSH_TRACE", enabled)
+    cred = {"sftp_host": "sftp.example.com", "sftp_login": "alice", "sftp_port": 22}
+    assert ("-v" in sftph_main._ssh_options(cred, batch_mode="yes")) is enabled
