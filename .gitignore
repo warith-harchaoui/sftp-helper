@@ -195,3 +195,6 @@ data/
 # known_hosts seeded for the containerised client (see docker-compose.yml).
 # Host-specific, and regenerated with ssh-keyscan whenever it is needed.
 .ssh/
+
+# unllm review sessions (local working state)
+.unllm/
