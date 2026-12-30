@@ -3235,14 +3235,28 @@ def _download_folder(
     return local_path
 
 
-def _command_batches(arcnames: list[str]) -> list[list[str]]:
-    """Split ``arcnames`` so each quoted list stays under :data:`_MAX_REMOTE_COMMAND`."""
+def _command_batches(arcnames: list[str], *, limit: int = _MAX_REMOTE_COMMAND) -> list[list[str]]:
+    """Split ``arcnames`` so each quoted list stays under ``limit`` characters.
+
+    Parameters
+    ----------
+    arcnames : list of str
+        Names to pass on one remote command line.
+    limit : int, optional
+        Characters per batch, :data:`_MAX_REMOTE_COMMAND` by default; a
+        command that names each file several times passes a fraction of it.
+
+    Returns
+    -------
+    list of list of str
+        The names, in order, cut into batches.
+    """
     batches: list[list[str]] = []
     current: list[str] = []
     length = 0
     for arc in arcnames:
         cost = len(shlex.quote(arc)) + 1
-        if current and length + cost > _MAX_REMOTE_COMMAND:
+        if current and length + cost > limit:
             batches.append(current)
             current, length = [], 0
         current.append(arc)
@@ -3293,6 +3307,46 @@ def _unpack_wanted(tar_path: str, wanted: dict[str, list[str]]) -> None:
         raise SFTPError(f"Bulk archive is missing {len(missing)} file(s), first: /{missing[0]}")
 
 
+def _remote_archive_script(remote_tar: str, batch: list[str], level: int) -> str:
+    """The ``sh`` script that reuses a kept archive of ``batch`` or builds it anew.
+
+    A kept archive is reused only when every file still exists and none is
+    newer than it (``find -newer``); otherwise it is rebuilt under a
+    temporary name (``$$``, the shell's pid, so two callers never write the
+    same file) and moved onto ``remote_tar`` in one step. The script prints
+    ``reuse`` or ``built``.
+
+    Parameters
+    ----------
+    remote_tar : str
+        Absolute remote path of the archive.
+    batch : list of str
+        Remote paths without their leading ``/``.
+    level : int
+        Gzip level, ``0`` for a plain tar.
+
+    Returns
+    -------
+    str
+        The script, to run as ``sh -c <script>``.
+    """
+    names = " ".join(shlex.quote(arc) for arc in batch)
+    # "./name" keeps a name that starts with "-" from reading as an option of
+    # find, which BusyBox's find takes no "--" for.
+    probes = " ".join(shlex.quote(f"./{arc}") for arc in batch)
+    target = shlex.quote(remote_tar)
+    # gzip runs as a second step joined by &&: POSIX sh has no pipefail, and a
+    # `tar | gzip` pipe would hide tar's exit.
+    finish = f'gzip -{level} "$B" && mv -f "$B.gz" "$T"' if level else 'mv -f "$B" "$T"'
+    return (
+        f"cd / || exit 1; T={target}; "
+        f'if [ -f "$T" ] && new=$(find {probes} -newer "$T" -print 2>/dev/null) '
+        '&& [ -z "$new" ]; then echo reuse; '
+        f'else B="$T.$$" && rm -f "$B" "$B.gz" && tar -cf "$B" -- {names} '
+        f"&& {finish} && echo built; fi"
+    )
+
+
 def _download_many_archive(
     files: list[tuple[str, str]], cred: dict, *, progress: bool = True
 ) -> dict[str, str]:
@@ -3301,13 +3355,20 @@ def _download_many_archive(
     Only called by :func:`download_many` after :func:`_probe_exec` has
     confirmed the server accepts exec. The mirror image of
     :func:`_upload_many_archive`: the remote ``tar`` reads every file in
-    place (``-C /`` and relative names, no staging copy, so no extra disk
-    on the server), writes one archive into a :func:`_remote_scratch_dir`,
-    compresses it with ``gzip -1`` or ``gzip -6`` when SSH compression is
-    off and the measured throughput says it pays
-    (:func:`_archive_gzip_level`), and the
-    archive comes back in one ``get``. Each file then goes straight to its
-    requested `local_path`, which may sit anywhere on the local disk.
+    place (relative names from ``/``, no staging copy, so no extra disk on
+    the server), compresses it with ``gzip -1`` or ``gzip -6`` when SSH
+    compression is off and the measured throughput says it pays
+    (:func:`_archive_gzip_level`), and the archive comes back in one
+    ``get``. Each file then goes straight to its requested `local_path`,
+    which may sit anywhere on the local disk.
+
+    The archive is named after the batch, on the server and locally, and is
+    kept when the download or the unpack fails. The next call with the same
+    files reuses the server's archive when no file changed since it was
+    built (see :func:`_remote_archive_script`), then resumes the local
+    ``.part`` that :func:`download` left. A finished unpack removes both.
+    ``find -newer`` compares whole seconds on some systems: a file rewritten
+    within the second its archive was built goes unseen.
 
     A batch whose remote command would exceed :data:`_MAX_REMOTE_COMMAND`
     is split into several archives.
@@ -3337,29 +3398,46 @@ def _download_many_archive(
         wanted.setdefault(arcname, []).append(local_path)
 
     level = _archive_gzip_level(cred)
-    for batch in _command_batches(sorted(wanted)):
-        with _remote_scratch_dir(cred) as stage_dir:
-            remote_tar = f"{stage_dir}/bulk.tar"
-            names = " ".join(shlex.quote(arc) for arc in batch)
-            # -C / with relative names: each member is named exactly by its
-            # arcname. `--` ends the options, so a name starting with "-"
-            # stays a name. gzip runs as a second step joined by &&: POSIX sh
-            # has no pipefail, and a `tar | gzip` pipe would hide tar's exit.
-            cmd = f"tar -cf {shlex.quote(remote_tar)} -C / -- {names}"
-            if level:
-                cmd += f" && gzip -{level} {shlex.quote(remote_tar)}"
-                remote_tar += ".gz"
-            res = _run_ssh_exec(cred, cmd)
-            if res["code"] != 0:
-                raise SFTPError(
-                    f"Remote archive staging/tar failed (exit {res['code']}): "
-                    f"{res['err'].strip() or res['out'].strip()}"
-                )
-            suffix = ".tar.gz" if level else ".tar"
-            with osh.temporary_filename(suffix=suffix, prefix="sftp-helper-bulk") as tar_path:
-                download(remote_tar, cred, tar_path, progress=progress)
-                _unpack_wanted(tar_path, {arc: wanted[arc] for arc in batch})
-        logger.info(f"Bulk archive download: {len(batch)} file(s), gzip level {level}")
+    suffix = ".tar.gz" if level else ".tar"
+    dest_root = cred["sftp_destination_path"].rstrip("/")
+    # Each name appears twice in the script (find, then tar), quoted again
+    # by sh -c: a third of the limit keeps the whole command under it.
+    for batch in _command_batches(sorted(wanted), limit=_MAX_REMOTE_COMMAND // 3):
+        # Named after the batch, so the next call with the same files finds
+        # both the server's archive and the local .part.
+        digest = hashlib.sha256(f"{_ARCHIVE_FORMAT}|{level}|".encode())
+        digest.update("\0".join(batch).encode())
+        name = f"sftp-helper-bulk-{digest.hexdigest()[:32]}{suffix}"
+        remote_tar = f"{dest_root}/{name}"
+        local_tar = os.path.join(tempfile.gettempdir(), name)
+
+        res = _run_ssh_exec(
+            cred, f"sh -c {shlex.quote(_remote_archive_script(remote_tar, batch, level))}"
+        )
+        if res["code"] != 0:
+            raise SFTPError(
+                f"Remote archive staging/tar failed (exit {res['code']}): "
+                f"{res['err'].strip() or res['out'].strip()}"
+            )
+        # Any failure from here keeps both archives for the next call.
+        try:
+            download(remote_tar, cred, local_tar, progress=progress)
+            _unpack_wanted(local_tar, {arc: wanted[arc] for arc in batch})
+        except Exception:
+            logger.warning(
+                f"Bulk download stopped; {remote_tar} is kept for the next call to resume"
+            )
+            raise
+        _drop_local(local_tar)
+        cleanup = _run_ssh_exec(cred, f"rm -f {shlex.quote(remote_tar)}")
+        if cleanup["code"] != 0:
+            logger.warning(
+                f"Failed to remove remote archive {remote_tar}: {cleanup['err'].strip()}"
+            )
+        logger.info(
+            f"Bulk archive download: {len(batch)} file(s), gzip level {level}, "
+            f"archive {res['out'].strip() or 'built'}"
+        )
 
     return dict(files)
 
@@ -3526,47 +3604,3 @@ def remote_tempfile(
         # Normal exit: remove the reserved file so it truly behaves like a
         # temporary. A no-op when the caller never uploaded anything.
         delete(sftp_address, cred)
-
-
-@contextmanager
-def _remote_scratch_dir(cred: dict) -> Iterator[str]:
-    """Reserve a unique remote directory (via exec) and ``rm -rf`` it on exit.
-
-    The directory-shaped counterpart to :func:`remote_tempfile`, which only
-    reserves a single file path. Used exclusively by
-    :func:`_download_many_archive` for a server-side mirror tree that
-    ``tar`` can archive in one pass — only meaningful once
-    :func:`_probe_exec` has already confirmed the server accepts exec (a
-    plain SFTP subsystem has no recursive-delete primitive of its own).
-
-    Parameters
-    ----------
-    cred : dict
-        Credentials dict.
-
-    Yields
-    ------
-    str
-        The reserved, already-created remote directory's absolute path.
-
-    Raises
-    ------
-    Exception
-        If the directory cannot be created.
-    """
-    # Same 128-bit-random naming scheme as remote_tempfile, under the same
-    # root, so two concurrent callers never collide.
-    path = f"{cred['sftp_destination_path'].rstrip('/')}/{secrets.token_hex(16)}.tmp"
-    res = _run_ssh_exec(cred, f"mkdir -p {shlex.quote(path)}")
-    if res["code"] != 0:
-        raise SFTPError(f"Failed to create remote scratch directory {path}: {res['err'].strip()}")
-    try:
-        yield path
-    finally:
-        # Best-effort: a cleanup failure here must never mask whatever
-        # exception (if any) is already propagating out of the with-block.
-        cleanup = _run_ssh_exec(cred, f"rm -rf {shlex.quote(path)}")
-        if cleanup["code"] != 0:
-            logger.warning(
-                f"Failed to remove remote scratch directory {path}: {cleanup['err'].strip()}"
-            )

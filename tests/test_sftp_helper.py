@@ -1544,6 +1544,48 @@ def test_download_many_dispatch(cred, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+def _fake_remote_archive(tmp_path, ext, members=None):
+    """A ``download`` stand-in that writes the archive the server would send."""
+    members = (
+        members
+        if members is not None
+        else (
+            ("var/www/uploads/a.txt", b"A"),
+            ("var/www/uploads/sub/b.txt", b"B"),
+            ("../escape.txt", b"X"),
+        )
+    )
+    downloaded = []
+
+    def fake_download(sftp_address, _cred, local_path, **_k):
+        downloaded.append((sftp_address, local_path))
+        # The requested entries at their arcname (remote path minus leading
+        # slash), plus a member nobody asked for, which is never written.
+        with tarfile.open(local_path, "w:gz" if ext == ".tar.gz" else "w") as tf:
+            for arcname, data in members:
+                staged = tmp_path / "_staged_src" / arcname.replace("..", "up")
+                staged.parent.mkdir(parents=True, exist_ok=True)
+                staged.write_bytes(data)
+                tf.add(staged, arcname=arcname)
+        return local_path
+
+    return fake_download, downloaded
+
+
+def _exec_recorder(monkeypatch, *, build_code: int = 0, answer: str = "built"):
+    """Record every remote command; the archive build answers ``build_code``."""
+    calls = []
+
+    def fake_exec(_cred, command):
+        calls.append(command)
+        if "tar -cf" in command:
+            return {"code": build_code, "out": answer if not build_code else "", "err": "tar: boom"}
+        return {"code": 0, "out": "", "err": ""}
+
+    monkeypatch.setattr(sftph_main, "_run_ssh_exec", fake_exec)
+    return calls
+
+
 @pytest.mark.parametrize(
     ("ssh_compression", "level", "ext"),
     [(True, 6, ".tar"), (False, 1, ".tar.gz"), (False, 0, ".tar")],
@@ -1556,33 +1598,8 @@ def test_download_many_archive_tars_in_place_downloads_and_unpacks(
     dest_b_copy = tmp_path / "copy" / "b.txt"
     monkeypatch.setattr(sftph_main, "_COMPRESSION", ssh_compression)
     monkeypatch.setattr(sftph_main, "gzip_level", lambda *_a, **_k: level)
-
-    exec_calls = []
-
-    def fake_exec(_cred, command):
-        exec_calls.append(command)
-        return {"code": 0, "out": "", "err": ""}
-
-    downloaded = []
-
-    def fake_download(sftp_address, _cred, local_path, **_k):
-        downloaded.append(sftp_address)
-        # Simulate the remote tarball landing locally with the requested
-        # entries at their arcname (remote path minus leading slash), plus a
-        # member nobody asked for, which must never be written anywhere.
-        with tarfile.open(local_path, "w:gz" if ext == ".tar.gz" else "w") as tf:
-            for arcname, data in (
-                ("var/www/uploads/a.txt", b"A"),
-                ("var/www/uploads/sub/b.txt", b"B"),
-                ("../escape.txt", b"X"),
-            ):
-                staged = tmp_path / "_staged_src" / arcname.replace("..", "up")
-                staged.parent.mkdir(parents=True, exist_ok=True)
-                staged.write_bytes(data)
-                tf.add(staged, arcname=arcname)
-        return local_path
-
-    monkeypatch.setattr(sftph_main, "_run_ssh_exec", fake_exec)
+    calls = _exec_recorder(monkeypatch)
+    fake_download, downloaded = _fake_remote_archive(tmp_path, ext)
     monkeypatch.setattr(sftph_main, "download", fake_download)
 
     files = [
@@ -1598,29 +1615,60 @@ def test_download_many_archive_tars_in_place_downloads_and_unpacks(
     assert dest_b_copy.read_text() == "B"
     assert not (tmp_path.parent / "escape.txt").exists()
     assert not list(tmp_path.rglob("*.part"))
-    # tar reads the files where they are: no staging copy on the server.
-    (tar_cmd,) = [c for c in exec_calls if c.startswith("tar ")]
-    assert "cp -p" not in tar_cmd
-    assert "-C / -- var/www/uploads/a.txt var/www/uploads/sub/b.txt" in tar_cmd
-    assert ("&& gzip -1" in tar_cmd) == (ext == ".tar.gz")
-    (archive,) = downloaded
-    assert archive.endswith(f"/bulk{ext}")
-    # The scratch dir holding the archive is removed afterwards.
-    assert any(c.startswith("rm -rf") for c in exec_calls)
+    (build,) = [c for c in calls if "tar -cf" in c]
+    # tar reads the files where they are, through sh whatever the login shell.
+    assert build.startswith("sh -c ")
+    assert "cp -p" not in build
+    assert "-- var/www/uploads/a.txt var/www/uploads/sub/b.txt" in build
+    # An archive kept from an earlier call is reused only if no file is newer.
+    assert "find ./var/www/uploads/a.txt ./var/www/uploads/sub/b.txt -newer" in build
+    assert ("gzip -1" in build) == (ext == ".tar.gz")
+    ((archive, local_tar),) = downloaded
+    assert "/var/www/uploads/sftp-helper-bulk-" in archive and archive.endswith(ext)
+    assert os.path.basename(local_tar) == os.path.basename(archive)
+    # A finished extraction removes the archive on both sides.
+    assert any(c.startswith("rm -f ") and archive in c for c in calls)
+    assert not os.path.exists(local_tar)
+
+
+def test_download_many_archive_names_repeat_for_the_same_batch(cred, tmp_path, monkeypatch):
+    """Same files, same archive: the next call finds the kept one and the local .part."""
+    monkeypatch.setattr(sftph_main, "gzip_level", lambda *_a, **_k: 0)
+    _exec_recorder(monkeypatch)
+    names = []
+    for order in ([0, 1], [1, 0]):
+        fake_download, downloaded = _fake_remote_archive(tmp_path, ".tar")
+        monkeypatch.setattr(sftph_main, "download", fake_download)
+        pairs = [
+            ("/var/www/uploads/a.txt", str(tmp_path / "a.txt")),
+            ("/var/www/uploads/sub/b.txt", str(tmp_path / "b.txt")),
+        ]
+        sftph_main._download_many_archive([pairs[i] for i in order], cred)
+        names.append(downloaded[0])
+    assert names[0] == names[1]
+
+
+def test_download_many_archive_keeps_the_archive_when_the_download_fails(
+    cred, tmp_path, monkeypatch
+):
+    calls = _exec_recorder(monkeypatch)
+
+    def cut(*_a, **_k):
+        raise sftph.SFTPError("Download failed after 4 attempt(s)")
+
+    monkeypatch.setattr(sftph_main, "download", cut)
+    with pytest.raises(sftph.SFTPError, match="Download failed"):
+        sftph_main._download_many_archive(
+            [("/var/www/uploads/a.txt", str(tmp_path / "a.txt"))], cred
+        )
+    assert not any(c.startswith("rm -f ") for c in calls)
 
 
 def test_download_many_archive_fails_when_a_file_is_missing(cred, tmp_path, monkeypatch):
     """A member absent from the archive raises, so download_many falls back
     to per-file and reports the real error for that file."""
-    monkeypatch.setattr(
-        sftph_main, "_run_ssh_exec", lambda *a, **k: {"code": 0, "out": "", "err": ""}
-    )
-
-    def fake_download(_addr, _cred, local_path, **_k):
-        with tarfile.open(local_path, "w"):
-            pass
-        return local_path
-
+    _exec_recorder(monkeypatch)
+    fake_download, _ = _fake_remote_archive(tmp_path, ".tar", members=())
     monkeypatch.setattr(sftph_main, "download", fake_download)
     with pytest.raises(Exception, match="missing 1 file"):
         sftph_main._download_many_archive(
@@ -1628,18 +1676,8 @@ def test_download_many_archive_fails_when_a_file_is_missing(cred, tmp_path, monk
         )
 
 
-def test_download_many_archive_cleans_up_scratch_dir_on_tar_failure(cred, tmp_path, monkeypatch):
-    exec_calls = []
-
-    def fake_exec(_cred, command):
-        exec_calls.append(command)
-        # The scratch dir's own creation (_remote_scratch_dir) and its
-        # eventual rm -rf both succeed; only the tar command fails.
-        if command.startswith("tar -cf"):
-            return {"code": 1, "out": "", "err": "tar: not found"}
-        return {"code": 0, "out": "", "err": ""}
-
-    monkeypatch.setattr(sftph_main, "_run_ssh_exec", fake_exec)
+def test_download_many_archive_reports_a_failed_build(cred, tmp_path, monkeypatch):
+    _exec_recorder(monkeypatch, build_code=1)
     monkeypatch.setattr(
         sftph_main, "download", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no download"))
     )
@@ -1647,7 +1685,6 @@ def test_download_many_archive_cleans_up_scratch_dir_on_tar_failure(cred, tmp_pa
         sftph_main._download_many_archive(
             [("/var/www/uploads/a.txt", str(tmp_path / "a.txt"))], cred
         )
-    assert any(c.startswith("rm -rf") for c in exec_calls)  # scratch dir still cleaned up
 
 
 def test_command_batches_stay_under_the_argument_limit():
@@ -1660,6 +1697,9 @@ def test_command_batches_stay_under_the_argument_limit():
     for batch in batches:
         assert sum(len(shlex.quote(n)) + 1 for n in batch) <= sftph_main._MAX_REMOTE_COMMAND
     assert sftph_main._command_batches(["a"]) == [["a"]]
+    # A tighter limit, for a command that names each file more than once.
+    small = sftph_main._command_batches(names, limit=sftph_main._MAX_REMOTE_COMMAND // 3)
+    assert len(small) > len(batches)
 
 
 # ---------------------------------------------------------------------------
