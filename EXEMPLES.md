@@ -398,7 +398,7 @@ destinations déjà présentes avec la même taille), `--no-resume` (abandonner
 un transfert partiel périmé au lieu de le continuer) et `--no-progress`.
 
 Les codes de sortie contiennent la réponse quand la commande en a une.
-`exists` et `dir-exists` écrivent `true` avec la sortie 0, ou `false` avec
+`exists` et `dir-exists` écrivent `true` avec la sortie 0 et `false` avec
 la sortie 1. Quand la vérification elle-même a échoué (connexion refusée,
 hôte injoignable), ils sortent en 2. « Absent » et
 « impossible de
@@ -415,7 +415,7 @@ Les sorties JSON suivent l'enveloppe de la suite,
 `{"ok": true, "data": ..., "error": null}`. `remote-stat`, `tempfile` et
 `show-credentials` l'affichent sans option. Pour un chemin absent,
 `remote-stat` écrit `"data": null` et sort en 1. Les autres commandes
-affichent leur ligne simple, ou l'enveloppe quand on leur passe `--json`
+affichent leur ligne simple sans option et l'enveloppe avec `--json`
 :
 
 ```console

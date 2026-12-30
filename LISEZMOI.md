@@ -70,7 +70,7 @@ Rien ici n'est promis sans preuve à l'appui : ces chiffres viennent directement
 - **Création de répertoires distants** avec la sémantique `mkdir -p`
   (`make_remote_directory`) : chaque niveau intermédiaire manquant est créé.
 - **Renommer des fichiers ou des répertoires distants** (`rename`, `rename_many`) :
-  toutes les paires partent dans un seul appel `sftp`, dans l'ordre, et le lot s'arrête
+  toutes les paires partent dans l'ordre, en un seul appel `sftp`. Le lot s'arrête
   au premier refus. Échanger un répertoire en ligne contre sa version préparée (`site`
   vers `site.bak`, puis `site.next` vers `site`) coûte une seule connexion ;
   `SFTPRenameError` donne les renommages faits avant le refus.
@@ -326,7 +326,7 @@ export SFTP_HELPER_COMPRESSION=no   # ou 0, false, off ; toute autre valeur la g
 
 Avec le multiplexage, la connexion maîtresse négocie la compression une fois pour les appels qui s'y attachent. Une connexion maîtresse ouverte avant le changement de variable garde son réglage jusqu'à sa fermeture, dix minutes au plus après son dernier appel.
 
-Les archives d'`upload_many` ou de `download_many` suivent le même interrupteur. Sous compression SSH, l'archive tar part brute, car des octets déjà passés par gzip repasseraient par zlib sans rien gagner. Sans elle, l'archive passe par gzip au niveau 1 ou 6, ou reste brute, selon le choix qui coûte le moins de temps « compresser puis envoyer » au débit mesuré sur les transferts précédents vers le même hôte.
+Les archives d'`upload_many` ou de `download_many` suivent le même interrupteur. Sous compression SSH, l'archive tar part brute, car des octets déjà passés par gzip repasseraient par zlib sans rien gagner. Sans elle, l'archive reste brute ou passe par gzip au niveau 1 ou 6, selon le choix qui coûte le moins de temps « compresser puis envoyer » au débit mesuré sur les transferts précédents vers le même hôte.
 
 ## Exposition multi-surface
 
