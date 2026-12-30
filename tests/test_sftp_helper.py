@@ -400,6 +400,38 @@ def test_list_dir_drops_batch_echo_and_full_paths(sftp, cred):
     assert sftph.list_dir("/srv/uploads", cred) == ["a.txt", "sub"]
 
 
+def test_list_dir_leaves_dotfiles_out_by_default(sftp, cred):
+    # `ls -1` without -a: the default stays the same as the local folder walk.
+    sftp.push(out="a.txt\n")
+    assert sftph.list_dir("/srv/site", cred) == ["a.txt"]
+    assert 'ls -1 "/srv/site"' in sftp.calls[0].batch
+
+
+def test_list_dir_hidden_lists_dotfiles(sftp, cred):
+    # A deploy script asked list_dir whether .htaccess was online, got no, and
+    # replaced it without a backup. hidden=True asks `ls -1a`; `.` and `..`
+    # are not entries.
+    sftp.push(out=".\n..\n.htaccess\n.well-known\na.txt\n")
+    assert sftph.list_dir("/srv/site", cred, hidden=True) == [".htaccess", ".well-known", "a.txt"]
+    assert 'ls -1a "/srv/site"' in sftp.calls[0].batch
+
+
+def test_list_dir_hidden_drops_dot_entries_given_as_full_paths(sftp, cred):
+    # Gandi answers with full paths: "/srv/site/." must not become an entry.
+    site = "/srv/site"
+    sftp.push(out="".join(f"{site}/{n}\n" for n in (".", "..", ".htaccess")))
+    assert sftph.list_dir(site, cred, hidden=True) == [".htaccess"]
+
+
+def test_list_dir_hidden_recursive_walks_hidden_directories(sftp, cred, monkeypatch):
+    monkeypatch.setattr(sftph_main, "_sftp_isdir", lambda c, p: p.endswith(".well-known"))
+    sftp.push(out=".htaccess\n.well-known\n")  # ls -1a /srv/site
+    sftp.push(out="security.txt\n")  # ls -1a /srv/site/.well-known
+    entries = sftph.list_dir("/srv/site", cred, recursive=True, hidden=True)
+    assert entries == [".htaccess", ".well-known/security.txt"]
+    assert 'ls -1a "/srv/site/.well-known"' in sftp.calls[1].batch
+
+
 def test_list_dir_decodes_octal_escaped_names(sftp, cred):
     # Gandi escapes every non-ASCII byte of a name as \ooo in `ls` output.
     sftp.push(out="Conditions_g\\303\\251n\\303\\251rales.pdf\nplain.txt\n")

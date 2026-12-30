@@ -2029,8 +2029,11 @@ def _sftp_ls_long(cred: dict, remote_path: str) -> list[dict]:
     return entries
 
 
-def _sftp_ls_flat(cred: dict, remote_path: str) -> list[str]:
+def _sftp_ls_flat(cred: dict, remote_path: str, *, hidden: bool = False) -> list[str]:
     """Immediate children of ``remote_path`` via a batch-mode ``ls -1``.
+
+    With ``hidden=True`` the command is ``ls -1a``: names starting with a dot
+    are listed too, ``.`` and ``..`` left out.
 
     Parameters
     ----------
@@ -2051,7 +2054,8 @@ def _sftp_ls_flat(cred: dict, remote_path: str) -> list[str]:
     Exception
         If the connection/auth fails, or the path is not a directory.
     """
-    res = _run_sftp(cred, [f'ls -1 "{remote_path}"'])
+    flags = "-1a" if hidden else "-1"
+    res = _run_sftp(cred, [f'ls {flags} "{remote_path}"'])
     if res["code"] != 0:
         err = res["err"]
         if any(marker in err for marker in _NOT_FOUND_MARKERS):
@@ -2069,11 +2073,15 @@ def _sftp_ls_flat(cred: dict, remote_path: str) -> list[str]:
         # names (seen on Gandi Simple Hosting). "/" cannot be part of a POSIX
         # filename, so the last component is the name either way, as in
         # _parse_ls_long_line.
-        names.append(_unescape_ls_name(ln.rsplit("/", 1)[-1]))
+        name = _unescape_ls_name(ln.rsplit("/", 1)[-1])
+        if name not in (".", ".."):
+            names.append(name)
     return names
 
 
-def _sftp_list(cred: dict, remote_path: str, *, recursive: bool = False) -> list[str]:
+def _sftp_list(
+    cred: dict, remote_path: str, *, recursive: bool = False, hidden: bool = False
+) -> list[str]:
     """List entries under ``remote_path``.
 
     Parameters
@@ -2107,7 +2115,7 @@ def _sftp_list(cred: dict, remote_path: str, *, recursive: bool = False) -> list
     Exception
         If the connection/auth fails, or the path is not a directory.
     """
-    top = _sftp_ls_flat(cred, remote_path)
+    top = _sftp_ls_flat(cred, remote_path, hidden=hidden)
     if not recursive:
         return top
 
@@ -2115,7 +2123,9 @@ def _sftp_list(cred: dict, remote_path: str, *, recursive: bool = False) -> list
     for name in top:
         child = f"{remote_path.rstrip('/')}/{name}"
         if _sftp_isdir(cred, child):
-            entries.extend(f"{name}/{sub}" for sub in _sftp_list(cred, child, recursive=True))
+            entries.extend(
+                f"{name}/{sub}" for sub in _sftp_list(cred, child, recursive=True, hidden=hidden)
+            )
         else:
             entries.append(name)
     return entries
@@ -2253,7 +2263,9 @@ def remote_dir_exist(ftp_dir: str, cred: dict) -> bool:
     return _sftp_isdir(cred, remote_path)
 
 
-def list_dir(ftp_dir: str, cred: dict, *, recursive: bool = False) -> list[str]:
+def list_dir(
+    ftp_dir: str, cred: dict, *, recursive: bool = False, hidden: bool = False
+) -> list[str]:
     """List a remote directory's contents.
 
     The missing counterpart to :func:`upload` for tooling that needs to know
@@ -2271,6 +2283,12 @@ def list_dir(ftp_dir: str, cred: dict, *, recursive: bool = False) -> list[str]:
         When ``True``, walks sub-directories too and returns paths relative
         to `ftp_dir` (e.g. ``"css/app.css"``). When ``False`` (default),
         returns only the immediate entries (one path component each).
+    hidden : bool, optional
+        When ``True``, names starting with a dot (``.htaccess``,
+        ``.well-known``) are listed too. ``False`` by default, like the local
+        folder walk, so a sync compares the same files on both sides. Ask
+        for them whenever "absent from the listing" decides something, a
+        backup before overwriting for instance.
 
     Returns
     -------
@@ -2294,7 +2312,7 @@ def list_dir(ftp_dir: str, cred: dict, *, recursive: bool = False) -> list[str]:
     """
     remote_path = strip_sftp_path(ftp_dir, cred)
     try:
-        entries = _sftp_list(cred, remote_path, recursive=recursive)
+        entries = _sftp_list(cred, remote_path, recursive=recursive, hidden=hidden)
         logger.info(f"SFTP list {ftp_dir}: {len(entries)} entrie(s)")
         return entries
     except SFTPConnectionError:
