@@ -39,7 +39,6 @@ import gzip
 import hashlib
 import logging
 import os
-import platform
 import re
 import secrets
 import shlex
@@ -61,10 +60,9 @@ from .transfer_plan import METER, SAMPLE_BYTES, gzip_level
 
 logger = logging.getLogger(__name__)
 
-# Diagnostics go through os-helper's logging surface (``osh.info`` /
-# ``osh.warning``) rather than the stdlib logger or bare ``print``. This is
-# the suite-wide convention: every helper package funnels its verbosity
-# through the same os-helper channel so applications tune it in one place.
+# Diagnostics go through this module logger rather than bare ``print``. The
+# suite-wide convention: libraries only emit records; the entry points
+# configure handlers once, through ``osh.init_logging``.
 
 # The external binary this module drives. OpenSSH ships on macOS, most Linux
 # distributions, and Windows 10 1809+ / Server 2019+; the command line is
@@ -414,15 +412,14 @@ def _install_hint(tool: str, *, apt: str, dnf: str, pacman: str, brew: str, wind
     -------
     str
         A single-line-per-option hint block, tailored to
-        ``platform.system()`` (``"Darwin"``, ``"Linux"``, ``"Windows"``);
-        a generic fallback line if the platform is none of those.
+        the host OS (macOS, Linux, Windows); a generic fallback line if
+        the platform is none of those.
     """
-    system = platform.system()
-    if system == "Darwin":
+    if osh.macos():
         return f"macOS: {brew}"
-    if system == "Linux":
+    if osh.linux():
         return f"Linux: {apt} (Debian/Ubuntu) | {dnf} (Fedora/RHEL) | {pacman} (Arch)"
-    if system == "Windows":
+    if osh.windows():
         return f"Windows: {windows}"
     return f"Install '{tool}' via your platform's package manager."
 
@@ -437,7 +434,7 @@ def _require_sftp_binary() -> None:
         The command itself is identical everywhere once installed; only
         *how you install it* differs, hence :func:`_install_hint`.
     """
-    if shutil.which(_SFTP_BIN) is None:
+    if osh.which(_SFTP_BIN) is None:
         hint = _install_hint(
             "sftp",
             apt="sudo apt install openssh-client",
@@ -482,7 +479,7 @@ def _password_prefix(cred: dict) -> tuple[list[str], dict[str, str], bool]:
     # auth needs the ``sshpass`` shim. We feed the secret through the
     # environment (``sshpass -e`` reads ``$SSHPASS``) so it is never visible in
     # the argv.
-    if shutil.which("sshpass") is None:
+    if osh.which("sshpass") is None:
         hint = _install_hint(
             "sshpass",
             apt="sudo apt install sshpass",
@@ -523,7 +520,7 @@ def _control_path(cred: dict) -> str:
         same master connection instead of starting a new one.
     """
     key = f"{cred['sftp_login']}@{cred['sftp_host']}:{cred.get('sftp_port') or 22}"
-    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    digest = osh.hash_string(key, size=16, algorithm="sha256")
     return str(Path(tempfile.gettempdir()) / f"sftp-helper-cm-{digest}.sock")
 
 
@@ -711,12 +708,14 @@ def _run_ssh_exec(cred: dict, command: str) -> dict:
 def _system(argv: list[str], env: dict[str, str]) -> tuple[int, str, str]:
     """Run ``argv`` (no shell) and return ``(returncode, stdout, stderr)``.
 
-    We drive the process directly rather than through ``os_helper.system``
-    because the **exit code** is the authoritative success signal, and that
-    helper does not expose it — it only asserts on non-zero. That distinction
-    matters: a modern OpenSSH client prints benign notices to stderr (e.g. the
-    post-quantum key-exchange warning) on a fully successful transfer, so
-    "stderr is non-empty" cannot mean "it failed". ``env`` is merged onto the
+    The **exit code** is the authoritative success signal: a modern OpenSSH
+    client prints benign notices to stderr (e.g. the post-quantum key-exchange
+    warning) on a fully successful transfer, so "stderr is non-empty" cannot
+    mean "it failed". The process is driven directly rather than through
+    ``os_helper.system`` for the decoding: on Windows, os-helper reads output
+    that is not valid UTF-8 in the ANSI code page as a whole, so one escaped
+    byte from OpenSSH would garble every UTF-8 file name of an ``ls`` listing;
+    ``errors="replace"`` below touches that byte alone. ``env`` is merged onto the
     current environment (used only to pass ``SSHPASS`` for password auth,
     keeping the secret out of the argv).
     """
@@ -852,12 +851,9 @@ def _master_alive(cred: dict) -> bool:
     path = _control_path(cred)
     if not os.path.exists(path):
         return False
-    proc = subprocess.run(  # noqa: S603, S607 — fixed argv, local control socket only
-        ["ssh", "-O", "check", "-o", f"ControlPath={path}", _target(cred)],
-        capture_output=True,
-        text=True,
-    )
-    return proc.returncode == 0
+    # log=False: a probe run before many calls would fill the log otherwise.
+    check = ["ssh", "-O", "check", "-o", f"ControlPath={path}", _target(cred)]
+    return osh.system(check, check_exitcode=False, log=False)["code"] == 0
 
 
 def _ensure_master(cred: dict) -> None:
@@ -984,8 +980,7 @@ def _run_sftp(cred: dict, commands: list[str], *, extra_env: dict[str, str] | No
 
     # ``sftp -b`` reads its command list from a file (not stdin), which keeps us
     # fully non-interactive. A trailing newline ensures the last command runs.
-    fd, batch_path = tempfile.mkstemp(prefix="sftp-helper-", suffix=".batch")
-    try:
+    with osh.temporary_filename(suffix=".batch", prefix="sftp-helper") as batch_path:
         # `encoding="utf-8"` explicitly: these commands carry remote and local
         # PATHS, which routinely hold accents. A bare `open` asks the locale,
         # so under `LC_ALL=C` — a container, a cron job, a CI image — the
@@ -993,16 +988,14 @@ def _run_sftp(cred: dict, commands: list[str], *, extra_env: dict[str, str] | No
         # UnicodeEncodeError before `sftp` is even invoked, naming the codec
         # rather than the file. Verified: the same write succeeds on a UTF-8
         # host and raises under `LC_ALL=C`.
-        with os.fdopen(fd, "w", encoding="utf-8") as fout:
+        # The file is created owner-only and removed on exit: it may hold a
+        # remote path but never a secret; still, nothing is left behind.
+        with open(batch_path, "w", encoding="utf-8") as fout:
             fout.write("\n".join(commands) + "\n")
         argv += ["-b", batch_path, _target(cred)]
         _last_call.seconds = 0.0
         code, out, err = _remote(cred, argv, env)
         return {"code": code, "out": out, "err": err, "seconds": _last_call.seconds}
-    finally:
-        # The batch file may hold a remote path but never a secret; still, leave
-        # nothing behind.
-        os.remove(batch_path)
 
 
 def _publish(

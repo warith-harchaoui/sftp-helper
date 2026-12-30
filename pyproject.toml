@@ -31,7 +31,7 @@ dependencies = [
     # package has, so the dependency cannot be optional either. It used to
     # sit in the [cli] extra beside an always-available argparse CLI.
     "click>=8.1",
-    "os-helper>=4.4.0",
+    "os-helper>=5.1.0",
 ]
 
 [project.optional-dependencies]

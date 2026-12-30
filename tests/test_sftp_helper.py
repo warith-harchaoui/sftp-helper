@@ -320,7 +320,7 @@ def test_password_without_sshpass_raises_with_os_specific_hint(sftp, cred, monke
         ("FreeBSD", "Install 'sshpass'"),  # unrecognized platform -> generic fallback
     ]:
         if system is not None:
-            monkeypatch.setattr(sftph_main.platform, "system", lambda system=system: system)
+            monkeypatch.setattr("platform.system", lambda system=system: system)
         with pytest.raises(Exception, match=expected):
             sftph.remote_file_exists("/folder/x.txt", cred)
 
@@ -330,7 +330,7 @@ def test_missing_sftp_binary_raises_with_os_specific_hint(sftp, cred, monkeypatc
     with pytest.raises(Exception, match="sftp"):
         sftph.remote_file_exists("/folder/x.txt", cred)  # real test-runner platform
 
-    monkeypatch.setattr(sftph_main.platform, "system", lambda: "Windows")
+    monkeypatch.setattr("platform.system", lambda: "Windows")
     with pytest.raises(Exception, match="OpenSSH Client"):
         sftph.remote_file_exists("/folder/x.txt", cred)
 

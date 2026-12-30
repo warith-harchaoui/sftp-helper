@@ -1,9 +1,17 @@
 """Pacing: jittered gaps between contacts, backoff only after earlier success."""
 
+import hashlib
+import logging
+import os
+import sys
+
+import pytest
+
 from sftp_helper import main as sftph_main
 
-# Captured at import, before the conftest fixture stubs it for every other test.
+# Captured at import, before the conftest fixture stubs them for every other test.
 REAL_ENSURE_MASTER = sftph_main._ensure_master
+REAL_MASTER_ALIVE = sftph_main._master_alive
 
 CRED = {"sftp_host": "example.org", "sftp_login": "u", "sftp_port": 22}
 DENIED = "u@example.org: Permission denied (publickey,password).\n"
@@ -246,3 +254,28 @@ def test_zero_refusal_retries_never_retries(monkeypatch):
     assert code == 255 and "Permission denied" in err
     assert len(calls) == 2
     assert all(s < 60 for s in sleeps)  # pacing gaps only, never the refusal backoff
+
+
+def test_control_socket_name_is_the_sha256_of_the_target():
+    """The socket name must not move: a running master would be orphaned."""
+    key = f"{CRED['sftp_login']}@{CRED['sftp_host']}:{CRED['sftp_port']}"
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    assert sftph_main._control_path(CRED).endswith(f"sftp-helper-cm-{digest}.sock")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a POSIX shell script stands in for ssh")
+@pytest.mark.parametrize(("exit_code", "alive"), [(0, True), (255, False)])
+def test_master_alive_reads_the_exit_code_quietly(
+    monkeypatch, tmp_path, caplog, exit_code, alive
+):
+    """``ssh -O check`` decides from its exit code, without logging the probe."""
+    fake_ssh = tmp_path / "ssh"
+    fake_ssh.write_text(f"#!/bin/sh\nexit {exit_code}\n")
+    fake_ssh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    socket = tmp_path / "cm.sock"
+    socket.write_text("")
+    monkeypatch.setattr(sftph_main, "_control_path", lambda _cred: str(socket))
+    with caplog.at_level(logging.INFO):
+        assert REAL_MASTER_ALIVE(CRED) is alive
+    assert "-O check" not in caplog.text

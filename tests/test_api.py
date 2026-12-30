@@ -528,12 +528,12 @@ def test_a_batch_file_survives_an_accented_path_under_an_ascii_locale() -> None:
     # argv is UTF-8 regardless. The runtime string still carries the accents,
     # which is the property under test.
     script = (
-        "import os, tempfile\n"
+        "import os_helper as osh\n"
         "name = 'r\\u00e9sum\\u00e9.pdf'\n"
-        "fd, p = tempfile.mkstemp(suffix='.batch')\n"
-        "with os.fdopen(fd, 'w', encoding='utf-8') as f:\n"
-        "    f.write('get \"/remote/' + name + '\"\\n')\n"
-        "assert open(p, encoding='utf-8').read().count(name) == 1\n"
+        "with osh.temporary_filename(suffix='.batch') as p:\n"
+        "    with open(p, 'w', encoding='utf-8') as f:\n"
+        "        f.write('get \"/remote/' + name + '\"\\n')\n"
+        "    assert open(p, encoding='utf-8').read().count(name) == 1\n"
     )
     result = subprocess.run(
         [sys.executable, "-c", script],
@@ -563,7 +563,7 @@ def test_the_batch_writer_states_its_encoding() -> None:
     source = (Path(__file__).resolve().parent.parent / "sftp_helper" / "main.py").read_text(
         encoding="utf-8"
     )
-    assert 'os.fdopen(fd, "w", encoding="utf-8") as fout' in source, (
+    assert 'open(batch_path, "w", encoding="utf-8") as fout' in source, (
         "the sftp batch file is written without an explicit encoding again"
     )
 
