@@ -976,6 +976,11 @@ def _ensure_master(cred: dict) -> None:
     opts = _ssh_options(cred, batch_mode="no")
     opts[0] = "-p"  # ssh spells the port flag lowercase (see _ssh_exec_argv)
     opts = [o.replace("ControlMaster=auto", "ControlMaster=yes") for o in opts]
+    # No -v here: in debug mode `ssh -f` keeps its stderr when it detaches, so
+    # the master held the pipe _system reads to the end and the call waited
+    # ControlPersist (ten minutes) for it to die. A refused master needs no
+    # trace: the next plain call logs in with one and explains the refusal.
+    opts = [o for o in opts if o != "-v"]
     _wait_turn(cred, reuse=False)
     try:
         code, _out, err = _system([*prefix, "ssh", *opts, "-f", "-N", _target(cred)], env)

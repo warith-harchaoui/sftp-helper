@@ -1948,6 +1948,30 @@ def test_the_master_connection_negotiates_compression_too(
     assert ("Compression=yes" in argv) is enabled
 
 
+def test_the_master_connection_is_opened_without_the_trace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``ssh -f`` sends its stdio to /dev/null when it detaches, except in
+    debug mode: with ``-v`` the detached master kept the stderr pipe that
+    _system reads to the end, so every call that opened a master waited for
+    it to die, ControlPersist (ten minutes) later. Seen on 2026-12-31: a
+    thirteen-file upload to Gandi took forty minutes, one step every ten."""
+    monkeypatch.setattr(sftph_main, "_SSH_TRACE", True)
+    monkeypatch.setattr(
+        sftph_main, "_password_prefix", lambda _c: (["sshpass", "-e"], {"SSHPASS": "x"}, True)
+    )
+    calls = []
+    monkeypatch.setattr(sftph_main, "_system", lambda argv, env: calls.append(argv) or (0, "", ""))
+    sftph_main._authenticated.add(sftph_main._control_path(_CRED))
+    _REAL_ENSURE_MASTER(_CRED)
+    (argv,) = calls
+    assert argv[-3:-1] == ["-f", "-N"]
+    assert "-v" not in argv
+    # The plain calls keep the trace that explains a refused login.
+    plain, _ = sftph_main._sftp_argv(_CRED)
+    assert "-v" in plain
+
+
 def test_sftp_and_ssh_share_one_option_builder() -> None:
     """One chokepoint, so a bound cannot be added to one path and miss the other.
 
