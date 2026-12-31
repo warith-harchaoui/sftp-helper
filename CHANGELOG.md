@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A refused password login now costs one attempt, not three.** OpenSSH asks for the password three times by default and `sshpass` answers every prompt, so each refused call counted as three failed logins and hastened a fail2ban lockout. Password auth now passes `NumberOfPasswordPrompts=1`; key auth is unchanged.
+
 ## [3.9.0] - 2026-12-31
 
 ### Fixed
