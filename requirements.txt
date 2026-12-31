@@ -9,7 +9,7 @@
 # The os-helper pin is kept in lock-step with the release tag below.
 
 # --- Suite dependency -----------------------------------------------------
-os-helper>=5.1.0
+os-helper>=5.2.0
 click>=8.1        # the CLI is click-built and not optional since the argparse door was dropped
 # --- Core runtime ---------------------------------------------------------
 # No Python SSH library: sftp-helper drives the system OpenSSH `sftp` client,

@@ -43,7 +43,6 @@ import re
 import secrets
 import shlex
 import shutil
-import subprocess
 import sys
 import tarfile
 import tempfile
@@ -796,32 +795,41 @@ def _system(argv: list[str], env: dict[str, str]) -> tuple[int, str, str]:
     The **exit code** is the authoritative success signal: a modern OpenSSH
     client prints benign notices to stderr (e.g. the post-quantum key-exchange
     warning) on a fully successful transfer, so "stderr is non-empty" cannot
-    mean "it failed". The process is driven directly rather than through
-    ``os_helper.system`` for the decoding: on Windows, os-helper reads output
-    that is not valid UTF-8 in the ANSI code page as a whole, so one escaped
-    byte from OpenSSH would garble every UTF-8 file name of an ``ls`` listing;
-    ``errors="replace"`` below touches that byte alone. ``env`` is merged onto the
-    current environment (used only to pass ``SSHPASS`` for password auth,
-    keeping the secret out of the argv).
+    mean "it failed". ``os_helper.system`` runs the process with
+    ``encoding="utf-8"``: without it, os-helper reads a Windows line that is
+    not valid UTF-8 in the ANSI code page, so one escaped byte from OpenSSH
+    would garble the UTF-8 file name on that line of an ``ls`` listing; the
+    explicit encoding turns that byte alone into U+FFFD. The child reads an
+    empty stdin (``sftp -b`` takes its commands from a file). ``env`` is
+    merged onto the current environment (used only to pass ``SSHPASS`` for
+    password auth, keeping the secret out of the argv).
     """
     logger.info("Executing: " + " ".join(shlex.quote(token) for token in argv))
-    # errors="replace": OpenSSH escapes part of a multibyte character in its
+    # encoding="utf-8": OpenSSH escapes part of a multibyte character in its
     # messages (macOS client, `字` came back as b"\xe5\\255\\227"), which
     # is not valid UTF-8. A strict decode raised UnicodeDecodeError and the
     # transfer of any such file failed before its exit code was even read.
     # Replacement touches only bytes that are not UTF-8: a name printed in
     # UTF-8 or in octal escapes (see _unescape_ls_name) comes through intact.
-    proc = subprocess.run(  # noqa: S603 — argv list, shell=False, no injection surface
+    # log=False: the line above already names the command once.
+    result = osh.system(
         argv,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
+        check_exitcode=False,
         env={**os.environ, **env},
+        log=False,
+        encoding="utf-8",
     )
+    # Universal newlines, as text mode read them before: "\r\n" and a lone
+    # "\r" both become "\n" on every platform (a Windows server's exec output).
+    out, stderr = (_universal_newlines(result[key]) for key in ("out", "err"))
     # The -v trace goes aside, read only to explain a failed login (_SSH_TRACE).
-    err, _last_call.trace = _split_trace(proc.stderr)
-    return proc.returncode, proc.stdout, err
+    err, _last_call.trace = _split_trace(stderr)
+    return result["code"], out, err
+
+
+def _universal_newlines(text: str) -> str:
+    """Turn every ``\\r\\n`` and lone ``\\r`` into ``\\n``, as text mode reads."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 # ---------------------------------------------------------------------------
@@ -3674,7 +3682,7 @@ def remote_tempfile(
     """
     # 128 bits of randomness makes an accidental collision on the reserved
     # name effectively impossible, so two concurrent callers never clash.
-    name = secrets.token_hex(16)
+    name = osh.random_name(size=32)
     if not osh.emptystring(ext):
         # Accept both "txt" and ".txt" from callers.
         name = f"{name}.{ext.lstrip('.')}"
