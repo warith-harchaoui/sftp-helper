@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Opening the shared connection no longer waits ten minutes.** In debug mode `ssh -f` keeps its stderr when it detaches. The master opened with `-v` held the pipe sftp-helper reads to the end, so the call that opened it waited for the master to die, `ControlPersist` later. The master now opens without `-v`; the other calls keep the trace.
+
 ### Changed (breaking)
 
 - **The command line keeps the suite's JSON contract.** `remote-stat`, `tempfile` and `show-credentials` print one envelope, `{"ok": true, "data": ..., "error": null}`, in place of the bare object. A script reads `.data.size` where it read `.size`. `remote-stat` of an absent path prints `"data": null` and still exits 1. The other commands keep their plain line and take `--json` to print the envelope. A failure under `--json` prints `{"ok": false, "data": null, "error": {"type", "message"}}` on stdout.
@@ -14,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`hidden=True` on `list_dir` and `list_dir_stat`.** Both leave names that start with a dot out by default, as the local folder walk does, so a sync compares the same files on both sides. A backup needs `.htaccess`: with `hidden=True` the listing keeps dotfiles and walks into hidden directories. `.` and `..` stay out.
 - **A refused login says how far it went.** Each `ssh` or `sftp` call runs with `-v`. sftp-helper keeps the trace out of the stderr that callers read. A failed login quotes its authentication steps and names the case: the server refused the password it received, sshpass sent no password, no method matched, or the connection closed before the password step. A bare "Permission denied" could not tell a wrong password from a lockout. Its throttling hint also misled after hours without a single call. sftp-helper makes no extra call after a refusal. `SFTP_HELPER_SSH_TRACE=no` (or `0`, `false`, `off`) turns it off.
 - **`sha256=` on `upload`.** The local file is hashed first, so a file with another digest stops before its first byte leaves. When the server runs commands, it then hashes the transferred copy with `sha256sum` (GNU, BusyBox) or `shasum -a 256` (macOS, BSD) before the copy takes its final name. A mismatch raises `ValueError` and leaves the destination untouched. An SFTP-only account checks the size alone and logs a warning. With `overwrite=False`, a remote file of the right size counts as in place only when the server's digest matches.
 - **`SFTPError`, exported by `sftp_helper`.** The failures the library raises on its own now use it, in place of a bare `Exception`. `SFTPConnectionError` and `SFTPRenameError` subclass it. Since it subclasses `Exception`, an existing `except Exception` still catches it.

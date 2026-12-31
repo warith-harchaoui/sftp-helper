@@ -608,6 +608,32 @@ def test_list_dir_stat_keeps_hidden_entries_out(sftp, cred):
     assert len(sftp.calls) == 1  # neither `.` nor `.git` was walked into
 
 
+def test_list_dir_stat_hidden_keeps_dotfiles_and_walks_hidden_directories(sftp, cred):
+    """hidden=True: a backup sees `.htaccess` and walks into `.well-known`;
+    `.` and `..` stay out, or the walk would list `.` forever."""
+    sftp.push(
+        out=(
+            "drwxr-xr-x  3 u g  512 Aug 10 10:30 .\n"
+            "drwxr-xr-x  9 u g  512 Aug 10 10:30 ..\n"
+            "-rw-r--r--  1 u g   42 Aug 10 10:30 .htaccess\n"
+            "drwxr-xr-x  2 u g  512 Aug 10 10:30 .well-known\n"
+            "-rw-r--r--  1 u g  100 Aug 10 10:30 a.txt\n"
+        )
+    )
+    sftp.push(
+        out=(
+            "drwxr-xr-x  2 u g  512 Aug 10 10:30 .\n"
+            "drwxr-xr-x  3 u g  512 Aug 10 10:30 ..\n"
+            "-rw-r--r--  1 u g    7 Aug 10 10:30 security.txt\n"
+        )
+    )
+    tree = sftph.list_dir_stat("/srv/uploads", cred, hidden=True)
+    assert set(tree) == {".htaccess", "a.txt", ".well-known/security.txt"}
+    assert tree[".htaccess"]["size"] == 42
+    assert len(sftp.calls) == 2
+    assert 'ls -la "/srv/uploads/.well-known"' in sftp.calls[-1].batch
+
+
 # ---------------------------------------------------------------------------
 # mkdir -p
 # ---------------------------------------------------------------------------

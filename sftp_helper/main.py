@@ -2176,7 +2176,7 @@ def _sftp_ls_long_many(cred: dict, directories: list[str]) -> list[list[dict]]:
     return listings
 
 
-def _sftp_walk_long(cred: dict, remote_path: str) -> dict[str, dict]:
+def _sftp_walk_long(cred: dict, remote_path: str, *, hidden: bool = False) -> dict[str, dict]:
     """Recursively stat every **file** under ``remote_path``, one call per depth level.
 
     Each listing comes from ``ls -la``, which gives the file/directory
@@ -2184,7 +2184,8 @@ def _sftp_walk_long(cred: dict, remote_path: str) -> dict[str, dict]:
     first: every directory found at one depth is listed in the same batch
     (:func:`_sftp_ls_long_many`, at most ``_WALK_DIRS_PER_CALL`` per call).
     A site of 294 directories six levels deep took 294 logins one directory
-    at a time; it now takes about six.
+    at a time; it now takes about six. Names starting with a dot stay out
+    unless ``hidden=True``; ``.`` and ``..`` stay out always.
 
     Parameters
     ----------
@@ -2213,7 +2214,9 @@ def _sftp_walk_long(cred: dict, remote_path: str) -> dict[str, dict]:
         deeper = []
         for (rel, directory), entries in zip(level, listings, strict=True):
             for entry in entries:
-                if entry["name"].startswith("."):
+                if entry["name"] in (".", ".."):
+                    continue
+                if entry["name"].startswith(".") and not hidden:
                     continue  # hidden entries stay out of a walk, as in list_dir and the local walk
                 child_rel = f"{rel}/{entry['name']}" if rel else entry["name"]
                 if entry["is_dir"]:
@@ -2383,7 +2386,7 @@ def remote_stat(sftp_address: str, cred: dict) -> dict | None:
         raise SFTPError(f"Failed to stat SFTP file {sftp_address}.\nError: {err}") from err
 
 
-def list_dir_stat(ftp_dir: str, cred: dict) -> dict[str, dict]:
+def list_dir_stat(ftp_dir: str, cred: dict, *, hidden: bool = False) -> dict[str, dict]:
     """Recursively stat every file under a remote directory, in one walk.
 
     The bulk counterpart to :func:`stat`: builds a full ``{relative_path:
@@ -2398,6 +2401,10 @@ def list_dir_stat(ftp_dir: str, cred: dict) -> dict[str, dict]:
         Full ``sftp://`` address or a plain remote directory path.
     cred : dict
         Credentials dict.
+    hidden : bool, default False
+        Also list names starting with a dot (``.htaccess``) and walk into
+        hidden directories. Off by default so a sync compares the same files
+        as the local folder walk; a backup wants it on.
 
     Returns
     -------
@@ -2421,7 +2428,7 @@ def list_dir_stat(ftp_dir: str, cred: dict) -> dict[str, dict]:
     """
     remote_path = strip_sftp_path(ftp_dir, cred)
     try:
-        tree = _sftp_walk_long(cred, remote_path)
+        tree = _sftp_walk_long(cred, remote_path, hidden=hidden)
         logger.info(f"SFTP stat {ftp_dir}: {len(tree)} file(s)")
         return tree
     except SFTPConnectionError:
