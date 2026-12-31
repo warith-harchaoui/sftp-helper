@@ -650,6 +650,11 @@ def _ssh_options(cred: dict, *, batch_mode: str) -> list[str]:
         "-o",
         "ConnectTimeout=30",
     ]
+    # Password auth (BatchMode=no): OpenSSH prompts three times by default and
+    # sshpass answers each prompt, so one refused call cost three failed logins
+    # and sped up a fail2ban lockout. One prompt, one attempt.
+    if batch_mode == "no":
+        opts += ["-o", "NumberOfPasswordPrompts=1"]
     if _SERVER_ALIVE_INTERVAL != "0":
         opts += [
             "-o",

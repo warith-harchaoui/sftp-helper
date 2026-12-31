@@ -349,6 +349,20 @@ def test_password_with_sshpass_uses_it(sftp, cred):
     assert os.environ.get("SSHPASS") is None
 
 
+def test_password_auth_sends_the_password_once(sftp, cred):
+    # OpenSSH asks three times by default and sshpass answers every prompt, so
+    # one refused call would cost three failed logins against fail2ban.
+    cred["sftp_passwd"] = "secret"
+    sftp.enable_sshpass()
+    sftph.remote_file_exists("/folder/x.txt", cred)
+    assert "NumberOfPasswordPrompts=1" in sftp.calls[0].argv
+
+
+def test_key_auth_leaves_password_prompts_alone(sftp, cred):
+    sftph.remote_file_exists("/folder/x.txt", cred)
+    assert "NumberOfPasswordPrompts=1" not in sftp.calls[0].argv
+
+
 # ---------------------------------------------------------------------------
 # Existence / directory probes
 # ---------------------------------------------------------------------------
