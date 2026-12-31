@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.9.0] - 2026-12-31
+
 ### Fixed
 
 - **Opening the shared connection no longer waits ten minutes.** In debug mode `ssh -f` keeps its stderr when it detaches. The master opened with `-v` held the pipe sftp-helper reads to the end, so the call that opened it waited for the master to die, `ControlPersist` later. The master now opens without `-v`; the other calls keep the trace.
